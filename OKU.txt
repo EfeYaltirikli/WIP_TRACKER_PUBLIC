@@ -1,4 +1,4 @@
-WIP TRACKER 2.4.0 - YENI TASARIM (Qt / PySide6)
+WIP TRACKER 2.5.0 - YENI TASARIM (Qt / PySide6)
 =============================================
 
 Bu surum ekranlari bastan yeni tasarimla (Qt) kurar.  Veri, hesaplar ve
@@ -10,7 +10,7 @@ eski surumle yan yana calisabilir.
   durur (zip / .txt yok, yeniden adlandirma gerekmez).  Repodan
   "Code > Download ZIP" ile indirin ve bir klasore acin.
 
-  18 adet .py olmali.  Calistirilan dosya: qt_app.py
+  19 adet .py olmali.  Calistirilan dosya: qt_app.py
   (KURTARMA.py uygulamanin parcasi degil, ayri bir aractir: veritabani
    bozulursa kullanilir - asagida "VERITABANI BOZULDUYSA".  PyInstaller
    derlemesine girmez.)
@@ -73,8 +73,58 @@ eski surumle yan yana calisabilir.
   qt_page_bottleneck.py Part Bottleneck
   qt_page_b1000.py     B1000 Live
   qt_page_forecast.py  Forecast
+  qt_forecast_tools.py Forecast > Tool need (2.5.0)
   qt_page_acc.py       Custom Analysis
   qt_page_settings.py  Data & Settings (ADMIN bolumu yalniz admin/co-admin)
+
+
+============================================================
+2.5.0  -  FORECAST > TOOL NEED (09.12.2026)
+--------------------------------------------------------------------------------
+  * FORECAST sayfasinda yeni gorunum: ust satirda "Load | Tool need".
+    Load eskisi gibi (tezgah gruplarinin yuku).  Tool need:
+      - OPERATIONS: hangi parcanin hangi operasyonlari sayilacak (parca
+        altinda rota adimlari, arama + "Select all shown").
+      - MACHINE GROUPS: yalniz bu tezgah gruplarinda calisan operasyonlar.
+      - "Only parts past the previous operation move": secilen parcanin
+        ILK secili operasyonundan bir onceki operasyonu bitirmemis seriler
+        yerinde durur (hic yurumez); o operasyonda bekleyenler ya da
+        gecmis olanlar yurur.
+      - PARTS COMING: secili operasyonlara gun gun kac parca gelecegi
+        (Load ile ayni simulasyon: How / Capacity / How far ahead
+        ayarlari gecerli).  Parca, o operasyon icin tezgaha baglandigi gun
+        sayilir.  Satirlar: parca-operasyon ya da tezgah grubu.  Her
+        fabrika haftasinin sonunda hafta toplami, solda THIS WEEK.
+      - TOOLS NEEDED: TOOL TABLE'da her parca-operasyon-takim icin
+        "per part" (bir parcanin kullandigi adet, ondalik olabilir: 0.25 =
+        4 parcada 1 takim).  Gelen parca x per part = takim ihtiyaci;
+        TO ORDER = bu haftanin ihtiyaci yukari yuvarlanmis.
+      - Takim tablosu ORTAK veritabaninda: herkes ayni tabloyu gorur ve
+        duzenler.  Excel'den ice aktarilabilir / sablon olarak disa
+        aktarilabilir (PART, OPERATION, TOOL, PER PART).
+      - Export to Excel: PARTS COMING, BY MACHINE GROUP, TOOLS NEEDED,
+        TOOL USES, TOOL TABLE ve SETTINGS sayfalari.
+    Secimler (gorunum, operasyonlar, gruplar, dondurma) hesaba kaydedilir.
+
+  DIGER DUZELTMELER (2.5.0)
+  * Ondalik kutular (takim tablosu "per part", Settings > Std margin ve
+    Max rework hour) "0.25" ve "0,25" yazimini AYNI okur.  Turkce
+    Windows'ta "0.25" eskiden 25 olarak okunuyordu.
+  * Forecast: Waterfall'daki "Remove clean ops / One entry per op" ya da
+    bayrak filtreleri degisince Forecast eski sonucu gostermeye devam
+    ediyordu; artik yeniden hesaplar.
+  * RW Analysis / Cause Op: EXCLUDE ya da ONLY bayrak filtresi acikken
+    bir seriye bayrak konunca sayilar eskide kaliyordu; artik guncellenir.
+  * Cause Op: "Rejected parts (all parts)" ayni seriyi iki farkli yazimla
+    (T000231 / t00 0231) iki kez sayiyordu.
+  * EXCEL CIKTILARI
+      - RW Analysis: birden cok parca secildiginde Excel alinamiyordu.
+        PER RAW DATA / PER SERIAL'a RW EMPLOYEE NO / NAME eklendi;
+        EMPLOYEE NO / NAME sutunlarinin adi CAUSE OP EMPLOYEE NO / NAME.
+      - Cause Op: tum sayilar metin olarak yaziliyordu; artik sayi
+        (yuzdeler 0.0% bicimli sayi) - toplanir, siralanir.
+      - Lead Time: STEPS sayfasina RW TIME / RW QUEUE sutunlari.
+      - Waterfall: ortalama / bekleme / kalan sureler artik sayi.
 
 
 ============================================================

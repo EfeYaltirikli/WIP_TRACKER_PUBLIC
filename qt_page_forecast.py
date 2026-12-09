@@ -22,6 +22,7 @@ from wip_core import (ALL, WEEKDAY_NAMES, _hhmm, _mmhh, allowed_part_keys, capac
 from qt_widgets import (ctx, Splitter, Card, ModuleCard, DataTable, FilterBar, Toggle, Seg,
                         FlowLayout, MultiSelect, label, button, hbox, ZoomControl, IconButton,
                         ModuleGrid, page_layout, page_head, export_button, heat_color)
+from qt_forecast_tools import ToolNeedView
 
 
 def shift_editor_state(takvim):
@@ -217,19 +218,34 @@ class Page(QWidget):
         ml.setVerticalSpacing(8)
         ml.addWidget(label("How far ahead", muted=True), 0, 0)
         ml.addWidget(hbox(self.days, label("days", muted=True), None, spacing=8), 0, 1)
+        # 2.5.0: the lines that only mean something on the LOAD view hide
+        # on the TOOL NEED view
+        self.load_only = []
         for r, (name, w) in enumerate((("How", self.mode), ("Rows", self.rows_sel),
                                        ("Capacity from", self.source), ("Cell", self.show_sel)),
                                       start=1):
-            ml.addWidget(label(name, muted=True), r, 0)
-            ml.addWidget(hbox(w, None), r, 1)
-        ml.addWidget(hbox(self.t_pct, None), 5, 0, 1, 2)
+            a, b = label(name, muted=True), hbox(w, None)
+            ml.addWidget(a, r, 0)
+            ml.addWidget(b, r, 1)
+            if w in (self.rows_sel, self.show_sel):
+                self.load_only += [a, b]
+        pct_row = hbox(self.t_pct, None)
+        ml.addWidget(pct_row, 5, 0, 1, 2)
+        self.load_only.append(pct_row)
         ml.addWidget(hbox(self.t_others, None), 6, 0, 1, 2)
         self.menu_btn = button("⚙  Forecast settings  ▾", slot=self.open_menu)
         self.chips_box = QWidget()
         self.chips_lay = FlowLayout(self.chips_box, 6)
-        self.zoom = ZoomControl(lambda: [self.table])
+        self.zoom = ZoomControl(lambda: [self.table] + (
+            [self.tools_view.ptable, self.tools_view.ttable]
+            if getattr(self, "tools_view", None) is not None else []))
+        # 2.5.0: LOAD (machine groups) or TOOL NEED (chosen operations,
+        # parts coming and the tools they use) - same filters, same settings
+        self.view_sel = Seg([("Load", "load"), ("Tool need", "tool")], "load")
+        self.view_sel.changed.connect(lambda _v: self.on_view())
         srow = QHBoxLayout()
         srow.setSpacing(8)
+        srow.addWidget(self.view_sel)
         srow.addWidget(self.menu_btn)
         srow.addWidget(self.chips_box, 1)
         srow.addWidget(self.zoom)
@@ -289,8 +305,13 @@ class Page(QWidget):
         self.edit.setVisible(False)
         self.grid.relayout()
 
+        self.tools_view = ToolNeedView(self)
+        self.tools_view.setVisible(False)
+        outer.addWidget(self.tools_view)
+
         # the colour key: small, at the very bottom
         leg = QWidget()
+        self.legend = leg
         ll = QHBoxLayout(leg)
         ll.setContentsMargins(2, 0, 0, 0)
         ll.setSpacing(14)
@@ -322,12 +343,15 @@ class Page(QWidget):
         while self.chips_lay.count():
             it = self.chips_lay.takeAt(0)
             if it.widget():
+                it.widget().hide()          # 2.5.0: gone at once, not at the next idle
                 it.widget().deleteLater()
         tags = ["%d days" % self.days.value(), self.mode.label(),
                 "Rows: " + self.rows_sel.label().lower(),
                 "Capacity: " + self.source.label(), "Cell: " + self.show_sel.label().lower()]
         if self.t_pct.isChecked():
             tags.append("Show %")
+        if self.tool_view():
+            tags = [t for t in tags if not t.startswith(("Rows:", "Cell:", "Show %"))]
         if self.t_others.isChecked() and self.chosen_parts() is not None:
             tags.append("Rest still use the machines")
         for t in tags:
@@ -341,6 +365,10 @@ class Page(QWidget):
         if not self.built:
             self.built = True
             self.refresh_sources()
+            # 2.5.0: the view this account left the page on
+            if self.tools_view.load_prefs() == "tool":
+                self.view_sel.set("tool")
+            self.show_view()
         self.timer.stop()
         self.refresh()
 
@@ -365,6 +393,29 @@ class Page(QWidget):
     def schedule(self):
         if self.built:
             self.timer.start(220)
+
+    # ---- 2.5.0: LOAD or TOOL NEED ----
+    def tool_view(self):
+        return self.view_sel.get() == "tool"
+
+    def show_view(self):
+        tool = self.tool_view()
+        # a card of the other view open in a window of its own goes back
+        # home: it would stop updating while its view is not shown
+        for c in ((self.load,) if tool else (self.tools_view.pc, self.tools_view.tc)):
+            if c.detached:
+                c.dock()
+        self.grid.setVisible(not tool)
+        self.legend.setVisible(not tool)
+        self.tools_view.setVisible(tool)
+        for w in self.load_only:
+            w.setVisible(not tool)
+        self.paint_chips()
+
+    def on_view(self):
+        self.tools_view.set_pref("view", self.view_sel.get())
+        self.show_view()
+        self.refresh()
 
     # ---- typed-in capacity ----
     def on_source(self):
@@ -566,12 +617,33 @@ class Page(QWidget):
                 tuple(sorted(k for k, t in self.bar.exclude_flags.items() if t.isChecked())),
                 ver, ann, json.dumps(read_rules().get("shift_schedule") or {}, sort_keys=True),
                 self.bar.wait_days(), plan, ctx.db.merge_on("forecast"),
-                tuple(sorted(manual_capacity(ctx.db).items())) if manual else None)
+                tuple(sorted(manual_capacity(ctx.db).items())) if manual else None,
+                self.analyzer_state())
+
+    @staticmethod
+    def analyzer_state():
+        """2.5.0: the shared analyzer's options (set on the WATERFALL page:
+        clean ops, one entry per op, flagged serials) change which route
+        lines and serials the forecast walks - a toggle there has to make
+        this page count again, not show what it had."""
+        an = ctx.wf_an
+        if an is None:
+            return None
+        ex = getattr(an, "exclude_serial_keys", None)
+        on = getattr(an, "only_serial_keys", None)
+        return (bool(getattr(an, "exclude_clean", False)), bool(getattr(an, "dedupe_ops", False)),
+                hash(frozenset(ex)) if ex else None,
+                hash(frozenset(on)) if on is not None else None)
 
     def refresh(self):
         if not self.built:
             return
         self.timer.stop()
+        if self.tool_view():
+            self.cap_lbl.setText(self.capacity_text())
+            self.paint_chips()
+            self.tools_view.refresh()
+            return
         ctx.busy(True, "Forecasting...")
         try:
             self.cap_lbl.setText(self.capacity_text())
@@ -617,6 +689,10 @@ class Page(QWidget):
         return "%.0f h" % v
 
     def draw(self):
+        if self.tool_view():
+            self.paint_chips()
+            self.tools_view.draw()
+            return
         data = self.state.get("last")
         if not data:
             return
@@ -837,6 +913,9 @@ class Page(QWidget):
 
     # ---------------------------------------------------------------
     def do_export(self):
+        if self.tool_view():
+            self.export_tools()
+            return
         data = self.state.get("last")
         if not data or not data["groups"]:
             QMessageBox.warning(self, "Nothing to export", "Run a forecast first.")
@@ -862,6 +941,26 @@ class Page(QWidget):
                                  for d in data["days"]])
                 ws.append([])
             wb.save(path)
+        except Exception as e:
+            QMessageBox.critical(self, "Export failed", str(e))
+            return
+        ctx.status("Exported: " + path)
+
+    def export_tools(self):
+        tv = self.tools_view
+        if tv.result is None or not tv.result["targets"]:
+            msg = ("None of the chosen operations runs on the machine groups picked."
+                   if tv.result is not None and tv.live_targets() else
+                   "Pick the operations to count first.")
+            QMessageBox.warning(self, "Nothing to export", msg)
+            return
+        path, _x = QFileDialog.getSaveFileName(
+            self, "Export", "Forecast_tools_%s.xlsx" % datetime.date.today().isoformat(),
+            "Excel (*.xlsx)")
+        if not path:
+            return
+        try:
+            tv.export(path)
         except Exception as e:
             QMessageBox.critical(self, "Export failed", str(e))
             return

@@ -15,7 +15,7 @@ import datetime
 import math
 
 from PySide6.QtCore import (Qt, Signal, QAbstractTableModel, QModelIndex, QRect, QRectF,
-                            QSize, QPoint, QPointF, QTimer, QEvent, QEventLoop)
+                            QSize, QPoint, QPointF, QTimer, QEvent, QEventLoop, QLocale)
 from PySide6.QtGui import (QColor, QPainter, QPen, QFont, QBrush, QPolygonF, QFontMetrics,
                            QPainterPath)
 from PySide6.QtWidgets import (QToolTip, QSplitter, QWidget, QFrame, QLabel, QPushButton,
@@ -23,7 +23,8 @@ from PySide6.QtWidgets import (QToolTip, QSplitter, QWidget, QFrame, QLabel, QPu
                                QLineEdit, QDialog, QListWidget, QListWidgetItem, QPlainTextEdit,
                                QTableView, QHeaderView, QAbstractItemView, QMenu, QApplication,
                                QMessageBox, QStyledItemDelegate, QScrollArea, QGridLayout,
-                               QFileDialog, QCalendarWidget, QAbstractScrollArea, QBoxLayout)
+                               QFileDialog, QCalendarWidget, QAbstractScrollArea, QBoxLayout,
+                               QDoubleSpinBox)
 
 from wip_core import (ALL, MONTH_NAMES, iso_year_week, week_offset, norm_text,
                       parse_date)
@@ -3373,6 +3374,37 @@ def analyses_import_dialog(parent):
     ctx.status("Imported %d lead time and %d custom analysis(es)."
                % (len(found["lt"]), len(found["acc"])))
     return True
+
+
+class DecimalSpin(QDoubleSpinBox):
+    """2.5.0: a decimal box that reads "0.25" AND "0,25" the same.
+
+    A plain QDoubleSpinBox follows the computer's language: on a Turkish
+    Windows "." is the THOUSANDS separator, so "0.25" typed in came out
+    as 25 - a hundred times too much, silently.  This one always shows a
+    point and takes a comma as a point too."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.setLocale(QLocale.c())
+        self.setGroupSeparatorShown(False)
+
+    def validate(self, text, pos):
+        return super().validate(text.replace(",", "."), pos)
+
+    def valueFromText(self, text):
+        return super().valueFromText(text.replace(",", "."))
+
+    def fixup(self, text):
+        return super().fixup(text.replace(",", "."))
+
+
+class ShortDecimalSpin(DecimalSpin):
+    """DecimalSpin without the trailing zeros (0.25, 2, 0.3333): a narrow
+    table cell shows the whole value."""
+
+    def textFromValue(self, v):
+        return ("%.*f" % (self.decimals(), v)).rstrip("0").rstrip(".") or "0"
 
 
 class NoWheelCombo(QComboBox):

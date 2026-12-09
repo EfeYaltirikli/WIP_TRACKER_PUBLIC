@@ -37,7 +37,7 @@ from wip_core import (DATASET_LABEL, DATASET_ORDER, UPLOAD_ROWS, MAPPING_VERSION
                       wf_canonical_from_sap, wf_read_traveler, write_db_pointer,
                       check_part_merges, merge_name, norm_text)
 from qt_widgets import (ctx, Card, DataTable, Toggle, Seg, FlowLayout, label, button, hbox,
-                        IconButton, page_layout, page_head, draw_icon)
+                        IconButton, page_layout, page_head, draw_icon, DecimalSpin)
 from qt_theme import MONO
 
 PAGE_WEEK_PAGES = [("analysis", "RW Analysis"), ("cause", "Cause Op"), ("waterfall", "Waterfall"),
@@ -1256,7 +1256,7 @@ class Page(QWidget):
         b = self.sections["rules"].blay
         cur = read_rules()
         b.addWidget(label("Std margin", muted=True))
-        self.tol = QDoubleSpinBox()
+        self.tol = DecimalSpin()          # 2.5.0: 0.5 and 0,5 both
         self.tol.setRange(0, 100)
         self.tol.setDecimals(1)
         self.tol.setValue(cur["std_tolerance"] * 100)
@@ -1571,7 +1571,7 @@ class Page(QWidget):
 
     def build_clean(self):
         b = self.sections["clean"].blay
-        self.max_hour = QDoubleSpinBox()
+        self.max_hour = DecimalSpin()
         self.max_hour.setRange(1, 999)
         self.max_hour.setDecimals(1)
         self.max_hour.setValue(float(ctx.db.max_rw_hour()))

@@ -7865,7 +7865,10 @@ def all_parts_totals(db, f):
    """
    where, params = build_time_clause(f)
    row = db.conn.execute(
-       "SELECT COUNT(DISTINCT serial_no) n, COALESCE(SUM(rw_hour), 0) h "
+       # 2.5.0: one serial written two ways ("T000231" / "t00 0231") is
+       # one part - the same key totals_by_part counts by
+       "SELECT COUNT(DISTINCT UPPER(REPLACE(serial_no,' ',''))) n, "
+       "COALESCE(SUM(rw_hour), 0) h "
        "FROM rw WHERE %s" % where, params).fetchone()
    return (row["n"] or 0), float(row["h"] or 0.0)
 
@@ -7963,7 +7966,12 @@ def run_analysis_cached(db, f):
    """
    want_details = bool(f.get("need_cause_details"))
    key_f = {k: v for k, v in f.items() if k != "need_cause_details"}
-   sig = (id(db), db.data_version(), json.dumps(key_f, sort_keys=True, default=str))
+   # 2.5.0: with an EXCLUDE / ONLY flag filter the answer also depends on
+   # the flags - a serial flagged since must not be served from the old
+   # result.  Without one, a note or flag changes nothing here.
+   ann = (db.annotation_version()
+          if (f.get("exclude_flag_kinds") or f.get("only_flag_kinds")) else None)
+   sig = (id(db), db.data_version(), ann, json.dumps(key_f, sort_keys=True, default=str))
    hit = _RESULT_CACHE.get(sig)
    if hit is not None:
        res, had_details = hit
@@ -8062,7 +8070,10 @@ RAW_EXPORT_COLS = [
    ("wc_code", "WORK CENTRE"), ("wc_name", "WORK CENTRE DESCRIPTION"),
    ("rw_date", "RW DATE"), ("iso_week", "FW WEEK"), ("engineer", "ENGINEER"),
    ("cause_wc", "CAUSE OP WORK CENTRE"), ("cause_machine", "CAUSE OP MACHINE"),
-   ("cause_emp_no", "EMPLOYEE NO"), ("cause_emp_name", "EMPLOYEE NAME"),
+   # 2.5.0: named as on the page - the cause op's employee is not the
+   # one who did the rework, and that one was missing from the file
+   ("cause_emp_no", "CAUSE OP EMPLOYEE NO"), ("cause_emp_name", "CAUSE OP EMPLOYEE NAME"),
+   ("emp_no", "RW EMPLOYEE NO"), ("emp_name", "RW EMPLOYEE NAME"),
 ]
 
 
@@ -8101,9 +8112,14 @@ def export_to_excel(result, path, serial_recs=None, serial_no=None):
    ws.title = "SUMMARY"
    ws["A1"] = "REWORK ANALYSIS REPORT"
    ws["A1"].font = Font(bold=True, size=14)
-   info = [("Engineer", f.get("engineer") or ALL),
-           ("Part group", f.get("part_group") or ALL),
-           ("Part number", f.get("part_no") or ALL),
+   def _txt(v):
+       # 2.5.0: a filter of several parts is a list - one cell of text
+       if isinstance(v, (list, tuple, set, frozenset)):
+           return ", ".join(str(x) for x in v) or ALL
+       return v or ALL
+   info = [("Engineer", _txt(f.get("engineer"))),
+           ("Part group", _txt(f.get("part_group"))),
+           ("Part number", _txt(f.get("part_no"))),
            ("Time frame", f.get("time_label", "")),
            ("Reject operations", ", ".join(f.get("reject_ops") or []) or ALL),
            ("Cause operations", ", ".join(f.get("cause_ops") or []) or ALL),
@@ -9899,7 +9915,9 @@ def export_leadtime_to_excel(path, part_disp, time_label, data, unit="hours",
        # on the row above, so a FROM column only repeated that row.
        head = ["OP", "DESCRIPTION",
                "AVG LEAD TIME (%s)" % u, "OPERATION TIME (%s)" % u, "QUEUE (%s)" % u,
-               "FLOW EFFICIENCY (%)", "SERIALS"]
+               "FLOW EFFICIENCY (%)", "SERIALS",
+               # 2.5.0: the two rework columns the page shows (2.4.0)
+               "RW TIME (%s)" % u, "RW QUEUE (%s)" % u]
        for i, h in enumerate(head, start=1):
            ws2.cell(row=1, column=i, value=h)
        _xl_head(ws2, 1, len(head), st)
@@ -9908,7 +9926,10 @@ def export_leadtime_to_excel(path, part_disp, time_label, data, unit="hours",
            vals = [s["to_op"], s["to_desc"], conv(s["avg_hours"]),
                    conv(s["cut_hours"]), conv(s["queue_hours"]),
                    round(s["efficiency"] * 100.0, 1) if s["efficiency"] is not None else None,
-                   s["n"]]
+                   s["n"],
+                   # blank, as on the page, when it rounds to 0.00
+                   (conv(s["rw_hours"]) or None) if s.get("rw_hours") else None,
+                   (conv(s["rwq_hours"]) or None) if s.get("rwq_hours") else None]
            for ci, v in enumerate(vals, start=1):
                ws2.cell(row=rr, column=ci, value=v).border = st["box"]
            rr += 1
@@ -10039,7 +10060,7 @@ def export_waterfall_to_excel(result, path, part_disp, unit, time_label):
            ("Total rework hours", round(result["rework_hours"], 3)),
            ("FTY", ("%.1f%%" % result["fty"]) if result["fty"] is not None else "-"),
            ("Average wait per part",
-            format_wf_hours(result["total_avg_hours"], unit)
+            _wf_num(result["total_avg_hours"], unit)
             if result["total_avg_hours"] is not None else "-"),
            ("Created", datetime.datetime.now().strftime("%d.%m.%Y %H:%M"))]
    r = 3
@@ -10067,10 +10088,12 @@ def export_waterfall_to_excel(result, path, part_disp, unit, time_label):
                 value=wf_current_op(row, route) or "").border = st["box"]
        ws2.cell(row=rr, column=3, value=row["status"]).border = st["box"]
        ws2.cell(row=rr, column=4,
-                value=format_wf_hours(row["waiting_hours"], unit)
+                value=_wf_num(row["waiting_hours"], unit)
                 if row["waiting_hours"] is not None else "").border = st["box"]
+       rem = wf_format_remaining(row["remaining"], unit)
        ws2.cell(row=rr, column=5,
-                value=wf_format_remaining(row["remaining"], unit)).border = st["box"]
+                value=_wf_num(row["remaining"][1], unit)
+                if row["remaining"][0] not in ("done", "insufficient") else rem).border = st["box"]
        for ci, col in enumerate(route, start=len(head) + 1):
            rec = row["opmap"].get(route_step(col))
            cell = ws2.cell(row=rr, column=ci)
@@ -10098,7 +10121,7 @@ def export_waterfall_to_excel(result, path, part_disp, unit, time_label):
        ws3.cell(row=rr, column=2, value=d["op"]).border = st["box"]
        ws3.cell(row=rr, column=3, value=d["desc"]).border = st["box"]
        ws3.cell(row=rr, column=4,
-                value=format_wf_hours(info_a["avg_hours"], unit)
+                value=_wf_num(info_a["avg_hours"], unit)
                 if info_a["avg_hours"] is not None else "-").border = st["box"]
        ws3.cell(row=rr, column=5, value=info_a["n_used"]).border = st["box"]
        ws3.cell(row=rr, column=6, value=info_a["n_excluded"]).border = st["box"]
@@ -10233,11 +10256,37 @@ def read_flags(path, sheet_name=None, header_row=None):
    return out, issues
 
 
+def _xl_number(head, v):
+   """(value, number_format) for a cell of a table built as screen text:
+   2.5.0 - "12.5%" and the hours / part counts go into Excel as NUMBERS
+   (they were text: no SUM, no sort).  Codes (ops, parts) stay text."""
+   if not isinstance(v, str):
+      return v, None
+   h = (head or "").upper()
+   t = v.strip()
+   try:
+      if t.endswith("%") and "%" in h:
+         return float(t[:-1]) / 100.0, "0.0%"
+      if "HOUR" in h or "PARTS" in h:
+         f = float(t)
+         return (int(f) if f.is_integer() and "PARTS" in h else f), None
+   except ValueError:
+      pass
+   return v, None
+
+
 def export_cause_to_excel(path, header_info, overall_cols, overall_rows,
                          detail_cols, detail_rows,
                          workcenter_cols=None, workcenter_rows=None):
    """The cause-op tables exactly as they are shown on screen."""
    wb, st = _xl_open()
+
+   def put(ws, row, col, head, v):
+      val, fmt = _xl_number(head, v)
+      c = ws.cell(row=row, column=col, value=val)
+      if fmt:
+         c.number_format = fmt
+      return c
    ws = wb.active
    ws.title = "SUMMARY"
    ws["A1"] = "CAUSE OP ANALYSIS"
@@ -10245,7 +10294,7 @@ def export_cause_to_excel(path, header_info, overall_cols, overall_rows,
    r = 3
    for k, v in header_info:
        ws.cell(row=r, column=1, value=k).font = st["Font"](bold=True)
-       ws.cell(row=r, column=2, value=v)
+       put(ws, r, 2, k, v)
        r += 1
    _xl_autosize(ws)
 
@@ -10255,7 +10304,8 @@ def export_cause_to_excel(path, header_info, overall_cols, overall_rows,
    _xl_head(ws2, 1, len(overall_cols), st)
    for ri, row in enumerate(overall_rows, start=2):
        for ci, v in enumerate(row, start=1):
-           ws2.cell(row=ri, column=ci, value=v).border = st["box"]
+           put(ws2, ri, ci, overall_cols[ci - 1] if ci <= len(overall_cols) else "",
+               v).border = st["box"]
    ws2.freeze_panes = "A2"
    _xl_autosize(ws2)
 
@@ -10265,7 +10315,8 @@ def export_cause_to_excel(path, header_info, overall_cols, overall_rows,
    _xl_head(ws3, 1, len(detail_cols), st)
    for ri, row in enumerate(detail_rows, start=2):
        for ci, v in enumerate(row, start=1):
-           ws3.cell(row=ri, column=ci, value=v).border = st["box"]
+           put(ws3, ri, ci, detail_cols[ci - 1] if ci <= len(detail_cols) else "",
+               v).border = st["box"]
    ws3.freeze_panes = "A2"
    _xl_autosize(ws3)
 
@@ -10276,7 +10327,8 @@ def export_cause_to_excel(path, header_info, overall_cols, overall_rows,
        _xl_head(ws4, 1, len(workcenter_cols), st)
        for ri, row in enumerate(workcenter_rows, start=2):
            for ci, v in enumerate(row, start=1):
-               ws4.cell(row=ri, column=ci, value=v).border = st["box"]
+               put(ws4, ri, ci, workcenter_cols[ci - 1] if ci <= len(workcenter_cols) else "",
+                   v).border = st["box"]
        ws4.freeze_panes = "A2"
        _xl_autosize(ws4)
 
@@ -10695,6 +10747,15 @@ def format_wf_hours(hours, unit):
    if unit == "days":
        return "%.2f" % (hours / 24.0)
    return "%.2f" % hours
+
+
+def _wf_num(hours, unit):
+   """format_wf_hours as a NUMBER for Excel (2.5.0: it was text - no SUM,
+   no sort); the same two places."""
+   if hours is None:
+      return None
+   hours = max(0.0, float(hours))
+   return round(hours / 24.0 if unit == "days" else hours, 2)
 
 
 def wf_format_remaining(remaining, unit):
@@ -12504,6 +12565,9 @@ def _forecast_jobs(db, part_keys=None, exclude_sold=True, analyzer=None,
            here = -1 if here is None else here
            serials += 1
            adim = 0
+           # 2.5.0: the step it stands on already closed?  The TOOL NEED
+           # view's "only parts past the previous operation" rule reads it.
+           here_done = here in set(row.get("done_positions") or ())
            for pos in range(max(here, 0), len(route)):
                col = route[pos]
                grp = norm_text(col.get("wc_group") or "")
@@ -12526,7 +12590,13 @@ def _forecast_jobs(db, part_keys=None, exclude_sold=True, analyzer=None,
                    continue
                jobs.append({"serial": row["serial_key"], "part": part_key,
                             "pos": pos, "here": here, "group": grp,
-                            "hours": kalan, "step": adim})
+                            "hours": kalan, "step": adim, "here_done": here_done,
+                            # 2.5.0: the route step itself - the TOOL NEED
+                            # view matches its targets by it, not by
+                            # position (the analyzer's route can leave
+                            # lines out: Waterfall's clean ops / one entry
+                            # per op)
+                            "stepk": route_step(col)})
                adim += 1
    return jobs, curves, serials, no_curve, birakilan
 
@@ -12549,7 +12619,7 @@ def _day_list(d1, d2):
 # Geriye iki durust okuma kaldi: STANDARD ve MACHINE.
 
 
-def forecast_by_standard(db, days, jobs, capacity):
+def forecast_by_standard(db, days, jobs, capacity, events=None):
    """WHEN each piece lands if the shop simply works through it.
 
    The other reading, and the one that answers "what if nothing else goes
@@ -12589,6 +12659,7 @@ def forecast_by_standard(db, days, jobs, capacity):
        baslar = max(d1, hazir.get(j["serial"], d1))
        kalan = j["hours"]
        son_gun = baslar
+       ilk_gun = None
        while kalan > 1e-9:
            gun = ilk_bos(grp, baslar)
            if gun is None:
@@ -12601,6 +12672,8 @@ def forecast_by_standard(db, days, jobs, capacity):
                tasan[0] += kalan
                son_gun = son
                break
+           if ilk_gun is None:
+               ilk_gun = gun
            yer = free[(grp, gun)]
            alinan = min(yer, kalan)
            free[(grp, gun)] = yer - alinan
@@ -12616,10 +12689,15 @@ def forecast_by_standard(db, days, jobs, capacity):
        # The part is free for its next operation the day after this one
        # finishes.
        hazir[j["serial"]] = son_gun + datetime.timedelta(days=1)
+       if events is not None:
+           # 2.5.0 (TOOL NEED): the day this piece of work STARTS on its
+           # group; None = it never got room inside the window.
+           events.append({"serial": j["serial"], "part": j["part"], "pos": j["pos"],
+                          "stepk": j.get("stepk"), "group": grp, "start": ilk_gun})
    return arrivals, tasan[0], parca_payi
 
 
-def forecast_by_machine(db, days, jobs, units, per_machine_day):
+def forecast_by_machine(db, days, jobs, units, per_machine_day, events=None):
    """TEZGAH TEZGAH: bir makine, bir parca, bitene kadar.
 
    Diger iki yontem isi bir GRUBUN gunluk saat havuzuna dagitir.  Saha
@@ -12664,14 +12742,26 @@ def forecast_by_machine(db, days, jobs, units, per_machine_day):
    # yuzden eksen, gun uzunluklarinin kumulatif toplamidir:
    #   kesim[k] = k numarali gunun BASLADIGI atolye saati
    # Bir atolye saatinin hangi gune dustugu bisect ile bulunur.
+   def hepsi_sonra():
+       # 2.5.0: no working hour in the window - every piece of work on a
+       # group WITH machines starts after it (one without machines never
+       # starts, and is said so: the 3rd value returned)
+       yok = sorted({j["group"] for j in jobs if int(round(units.get(j["group"], 0))) <= 0})
+       if events is not None:
+           for j in jobs:
+               if j["group"] in yok:
+                   continue
+               events.append({"serial": j["serial"], "part": j["part"], "pos": j["pos"],
+                              "stepk": j.get("stepk"), "group": j["group"], "start": None})
+       return yok
    cgun = [d for d in days if is_working_day(d)]
    if not cgun:
-       return {}, {}, [], 0.0, {}, {}
+       return {}, {}, hepsi_sonra(), 0.0, {}, {}
    gun_saat = [day_shift_hours(d.weekday()) for d in cgun]
    if per_machine_day and not any(gun_saat):
        gun_saat = [per_machine_day] * len(cgun)
    if not any(gun_saat):
-       return {}, {}, [], 0.0, {}, {}
+       return {}, {}, hepsi_sonra(), 0.0, {}, {}
    kesim = [0.0]
    for h in gun_saat:
        kesim.append(kesim[-1] + h)
@@ -12714,6 +12804,12 @@ def forecast_by_machine(db, days, jobs, units, per_machine_day):
        hazir, sk, i = heapq.heappop(kuyruk)
        if hazir >= ufuk:
            tasan += sum(x["hours"] for x in adimlar[sk][i:])
+           if events is not None:
+               # 2.5.0: every step still ahead starts after the window
+               for x in adimlar[sk][i:]:
+                   events.append({"serial": sk, "part": x["part"], "pos": x["pos"],
+                                  "stepk": x.get("stepk"), "group": x["group"],
+                                  "start": None})
            continue
        job = adimlar[sk][i]
        g = job["group"]
@@ -12723,6 +12819,12 @@ def forecast_by_machine(db, days, jobs, units, per_machine_day):
        heapq.heappush(makine[g], bit)
        araliklar.append((g, basla, bit, job["part"]))
        bekleme.append((g, hazir, basla, job["hours"], job["part"], sk))
+       if events is not None:
+           # 2.5.0 (TOOL NEED): the working day the part goes on the
+           # machine; None = after the end of the window.
+           events.append({"serial": sk, "part": job["part"], "pos": job["pos"],
+                          "stepk": job.get("stepk"), "group": g,
+                          "start": cgun[gun_of(basla)] if basla < ufuk else None})
        if i + 1 < len(adimlar[sk]):
            heapq.heappush(kuyruk, (bit, sk, i + 1))
 
@@ -12946,3 +13048,356 @@ def forecast_load(db, d1, d2, part_keys=None, exclude_sold=True,
            "dropped_idle": durmus, "max_wait_days": max_wait_days,
            "queue_n_day": {}, "queue_n_part_day": {},
            "all_groups": sorted({g for g, _d in arrivals} | set(capacity))}
+
+
+# =====================================================================
+#  2.5.0  TOOL NEED  (Forecast page)
+# =====================================================================
+#
+# "How many parts reach the operations I care about in the coming days,
+#  and so how many tools will I need?"
+#
+# The parts come out of the SAME simulation the Forecast page draws
+# (machine by machine, or standard times): every piece of work on the
+# floor is walked forward, and the day each piece STARTS on its machine
+# is the day its tool is used.  On top of that:
+#
+#   TARGETS   which operations (route steps, 280/1 as on the traveler) of
+#             which parts are counted.
+#   GROUPS    only the targets that run on these machine groups.
+#   FREEZE    "only the parts past the previous operation move": a serial
+#             of a target part that has not yet finished the step just
+#             before the part's FIRST target step stands still - it is left
+#             out of the simulation altogether.  Those that have (sitting
+#             at the target, or already beyond it) move as usual.
+#   TOOLS     typed per (part, step, tool): how many of that tool ONE part
+#             uses there, a fraction allowed (0.25 = one tool per 4 parts).
+#             Kept in the shared database - every account sees the same
+#             table.
+
+TOOL_TABLE_KEY = "forecast_tool_table"
+
+
+def _num(v):
+   try:
+      if isinstance(v, str):
+         v = v.strip().replace(",", ".")
+      f = float(v)
+   except (TypeError, ValueError):
+      return None
+   return f if f == f and f not in (float("inf"), float("-inf")) else None
+
+
+def clean_tool_rows(rows):
+   """[{"part", "step", "tool", "per_part"}] tidied: part normalised, step
+   as on the traveler (step_key), empty / non-positive lines dropped and a
+   repeated (part, step, tool) kept once (the last one wins - it is the
+   one typed most recently)."""
+   out = {}
+   for r in rows or ():
+      if not isinstance(r, dict):
+         continue
+      part = norm_text(r.get("part"))
+      raw_step = clean_str(r.get("step"))
+      tool = clean_str(r.get("tool"))
+      per = _num(r.get("per_part"))
+      if not part or not raw_step or not tool or per is None or per <= 0:
+         continue
+      op, _sl, seq = raw_step.partition("/")
+      step = step_key(op, seq or None)
+      if not step:
+         continue
+      out[(part, step, tool.upper())] = {"part": part, "step": step, "tool": tool,
+                                         "per_part": round(per, 6)}
+   return sorted(out.values(), key=lambda r: (r["part"], _step_order(r["step"]),
+                                              r["tool"].upper()))
+
+
+def _step_order(step):
+   op, _sl, seq = str(step).partition("/")
+   try:
+      return (0, float(op), float(seq or 0), "")
+   except ValueError:
+      return (1, 0.0, 0.0, str(step))
+
+
+def tool_table(db):
+   raw = db.get_meta(TOOL_TABLE_KEY, None)
+   return clean_tool_rows(raw if isinstance(raw, list) else [])
+
+
+def set_tool_table(db, rows):
+   """Saves the shared tool table.  A read-only copy cannot - says so
+   instead of pretending."""
+   if getattr(db, "read_only", False):
+      raise RuntimeError("This copy is open read-only - the tool table cannot be saved.")
+   clean = clean_tool_rows(rows)
+   db.set_meta(TOOL_TABLE_KEY, clean)
+   return clean
+
+
+TOOL_SHEET = "TOOL TABLE"
+TOOL_HEAD = ["PART", "OPERATION", "TOOL", "PER PART"]
+
+
+def tool_table_export(path, rows, part_names=None):
+   """The tool table as an Excel file - also the TEMPLATE to fill in: the
+   same four columns are what tool_table_import reads back."""
+   from openpyxl import Workbook
+   from openpyxl.styles import Font
+   wb = Workbook()
+   ws = wb.active
+   ws.title = TOOL_SHEET
+   ws.append(TOOL_HEAD)
+   for c in ws[1]:
+      c.font = Font(bold=True)
+   names = part_names or {}
+   for r in clean_tool_rows(rows):
+      ws.append([names.get(r["part"], r["part"]), r["step"], r["tool"], r["per_part"]])
+   for col, w in zip("ABCD", (22, 12, 28, 10)):
+      ws.column_dimensions[col].width = w
+   rd = wb.create_sheet("READ ME")
+   for line in ("One line = one tool used on one operation of one part.",
+                "PART: the part number as on the traveler.",
+                "OPERATION: the route step - 280, or 280/1 for a sequence.",
+                "TOOL: the tool's name or code.",
+                "PER PART: how many of that tool ONE part uses on that operation."
+                "  A fraction is fine: 0.25 = one tool every 4 parts.",
+                "Import reads the sheet TOOL TABLE (or the first sheet) and REPLACES the table."):
+      rd.append([line])
+   rd.column_dimensions["A"].width = 100
+   wb.save(path)
+
+
+def tool_table_import(path):
+   """(rows, problems) read from an Excel file laid out as
+   tool_table_export writes it.  The header row is found by its names, so
+   a column moved or an extra column added does not matter."""
+   from openpyxl import load_workbook
+   wb = load_workbook(path, read_only=True, data_only=True)
+   try:
+      # the TOOL TABLE sheet first, then every other one in order - the
+      # first with the four headings is the one read
+      sheets = sorted(wb.worksheets, key=lambda w: w.title != TOOL_SHEET)
+      books = [list(w.iter_rows(values_only=True)) for w in sheets]
+   finally:
+      wb.close()
+   want = {"PART": "part", "PART NO": "part", "OPERATION": "step", "OP": "step",
+           "STEP": "step", "TOOL": "tool", "PER PART": "per_part",
+           "QTY PER PART": "per_part", "USE PER PART": "per_part"}
+   head_at, cols, lines = None, {}, []
+   for book in books:
+      for i, line in enumerate(book[:20]):
+         found = {}
+         for j, v in enumerate(line or ()):
+            k = want.get(clean_str(v).upper())
+            if k and k not in found:
+               found[k] = j
+         if len(found) == 4:
+            head_at, cols, lines = i, found, book
+            break
+      if head_at is not None:
+         break
+   if head_at is None:
+      return [], ["No header row with PART, OPERATION, TOOL and PER PART was found."]
+   rows, problems = [], []
+   for n, line in enumerate(lines[head_at + 1:], start=head_at + 2):
+      line = list(line or ())
+
+      def cell(k):
+         j = cols[k]
+         return line[j] if j < len(line) else None
+      vals = {k: cell(k) for k in cols}
+      if all(v in (None, "") for v in vals.values()):
+         continue
+      step = vals["step"]
+      if isinstance(step, float) and step.is_integer():
+         step = int(step)
+      per = _num(vals["per_part"])
+      if not clean_str(vals["part"]) or not clean_str(step) or not clean_str(vals["tool"]):
+         problems.append("Line %d: PART, OPERATION and TOOL are all needed." % n)
+         continue
+      if per is None or per <= 0:
+         problems.append("Line %d: PER PART must be a number above 0." % n)
+         continue
+      rows.append({"part": vals["part"], "step": clean_str(step), "tool": vals["tool"],
+                   "per_part": per})
+   return clean_tool_rows(rows), problems
+
+
+def forecast_tool_need(db, d1, d2, targets, part_keys=None, exclude_sold=True,
+                       analyzer=None, mode="machine", source="plan", groups=None,
+                       serial_keys=None, exclude_serial_keys=None,
+                       max_wait_days=None, freeze=False, tools=None):
+   """Parts reaching the TARGET operations, day by day, and the tools they
+   use.  See the block comment above.
+
+   targets      {part_key: {step, ...}}  (real part keys, not merged)
+   part_keys    what the simulation runs on (None = the whole shop, so
+                the targets queue behind everybody else)
+   groups       machine groups whose targets are counted (None = all)
+   tools        the tool table rows (None = read the shared one)
+
+   Returns {"days", "targets": [...], "tools": [...], "uses": [...],
+            "frozen", "moving", "mode", ...}; see the keys below.
+   """
+   today = datetime.date.today()
+   d1 = d1 or today
+   d2 = d2 or (d1 + datetime.timedelta(days=30))
+   days = _day_list(d1, d2)
+   want = {norm_text(pk): {route_step({"step": s}) for s in (st or ())}
+           for pk, st in (targets or {}).items() if st}
+   want = {pk: st for pk, st in want.items() if st}
+   grp_ok = {norm_text(g) for g in groups} if groups else None
+   if tools is None:
+      tools = tool_table(db)
+
+   # Routes of the target parts, AS THE SIMULATION WALKS THEM: the
+   # analyzer's route (Waterfall's "clean ops" / "one entry per op" can
+   # leave lines out of it).  Positions on it are what the jobs carry.
+   analyzer = analyzer or WFAnalyzer(db)
+   first_pos = {}
+   names = dict(db.wf_parts(False))
+   target_rows = []
+   for pk in sorted(want, key=lambda k: names.get(k, k)):
+      raw = {route_step(c): c for c in (db.wf_traveler_for(pk) or [])}
+      route = (analyzer.analyze_all_time(pk) or {}).get("route") or []
+      by_step = {route_step(c): c for c in route}
+      # FREEZE is measured from the FIRST ticked step, whatever the
+      # machine-group filter shows
+      poss = [by_step[st]["position"] for st in want[pk] if st in by_step]
+      if poss:
+         first_pos[pk] = min(poss)
+      for st in sorted(want[pk], key=_step_order):
+         col = by_step.get(st)
+         info = col or raw.get(st)
+         grp = norm_text((info or {}).get("wc_group") or "")
+         if grp_ok is not None and grp not in grp_ok:
+            continue
+         std = float((info or {}).get("std_hour") or 0.0)
+         problem = ("not on the route" if info is None else
+                    "left out by the Waterfall options (clean ops / one entry per op)"
+                    if col is None else
+                    "no machine group" if not grp else
+                    "no standard time" if std <= 0 else "")
+         target_rows.append({"part": pk, "part_disp": names.get(pk, pk), "step": st,
+                             "label": (info or {}).get("label") or st,
+                             "desc": (info or {}).get("desc") or "", "group": grp,
+                             "std": std, "pos": (col or {}).get("position"),
+                             "problem": problem, "days": {}, "total": 0,
+                             "later": 0})
+
+   capacity = group_capacity_per_day(db, source=source)
+   units, _machines, _people = capacity_from(db, source)
+   jobs, _curves, _serials, _no_curve, durmus = _forecast_jobs(
+      db, part_keys, exclude_sold, analyzer, serial_keys=serial_keys,
+      exclude_serial_keys=exclude_serial_keys, max_wait_days=max_wait_days, merge=False)
+
+   frozen, moving = set(), set()
+   if freeze:
+      kept = []
+      for j in jobs:
+         p0 = first_pos.get(j["part"])
+         if p0 is not None:
+            here = j["here"]
+            # nothing before the first step: a serial not started yet is
+            # waiting AT it, so it moves
+            past = (here >= p0 or (here == p0 - 1 and j.get("here_done"))
+                    or p0 == 0)
+            (moving if past else frozen).add(j["serial"])
+            if not past:
+               continue
+         kept.append(j)
+      jobs = kept
+   else:
+      moving = {j["serial"] for j in jobs if j["part"] in first_pos}
+
+   events = []
+   no_cap = set()
+   if mode == "machine":
+      _p, _m, no_cap, _t, _q, _qp = forecast_by_machine(
+         db, days, jobs, units, shop_hours_per_day(), events=events)
+      no_cap = set(no_cap)
+   else:
+      forecast_by_standard(db, days, jobs, capacity, events=events)
+      no_cap = {j["group"] for j in jobs if capacity.get(j["group"], 0.0) <= 0}
+
+   index = {(t["part"], t["step"]): t for t in target_rows if t["pos"] is not None}
+   day_set = set(days)
+   for e in events:
+      t = index.get((e["part"], e.get("stepk")))
+      if t is None:
+         continue
+      if e["group"] in no_cap:
+         continue                  # never starts: said as a problem below
+      if e["start"] is None or e["start"] not in day_set:
+         t["later"] += 1
+         continue
+      t["days"][e["start"]] = t["days"].get(e["start"], 0) + 1
+      t["total"] += 1
+   for t in target_rows:
+      if not t["problem"] and t["group"] in no_cap:
+         t["problem"] = "no machines on this group"
+
+   res = {"days": days, "targets": target_rows, "frozen": len(frozen),
+          "moving": len(moving), "freeze": bool(freeze), "mode": mode,
+          "source": source, "dropped_idle": durmus,
+          "groups": sorted(grp_ok) if grp_ok else None}
+   apply_tools(res, tools)
+   return res
+
+
+def apply_tools(res, tools):
+   """Puts the tool need on a forecast_tool_need result: parts counted x
+   how many of the tool one part uses.  Separate so a change to the tool
+   table does not run the simulation again.  Kept per USE (tool, part,
+   step) as well, so the page can show where a tool's need comes from."""
+   by_target = {(t["part"], t["step"]): t for t in res["targets"]}
+   uses, need = [], {}
+   for r in clean_tool_rows(tools):
+      t = by_target.get((r["part"], r["step"]))
+      if t is None:
+         continue
+      u = {"tool": r["tool"], "part": t["part"], "part_disp": t["part_disp"],
+           "step": t["step"], "label": t["label"], "group": t["group"],
+           "per_part": r["per_part"],
+           "days": {d: n * r["per_part"] for d, n in t["days"].items()},
+           "parts": t["total"]}
+      u["total"] = sum(u["days"].values())
+      uses.append(u)
+      k = r["tool"].upper()
+      e = need.setdefault(k, {"tool": r["tool"], "days": {}, "total": 0.0, "uses": []})
+      for d, v in u["days"].items():
+         e["days"][d] = e["days"].get(d, 0.0) + v
+      e["total"] += u["total"]
+      e["uses"].append(u)
+   have = {(u["part"], u["step"]) for u in uses}
+   res["tools"] = sorted(need.values(), key=lambda e: (-e["total"], e["tool"].upper()))
+   res["uses"] = uses
+   res["no_tool"] = [t for t in res["targets"] if (t["part"], t["step"]) not in have]
+   return res
+
+
+def tool_week_columns(days, week_start):
+   """[(kind, value)] for a day-by-day table with a week total after each
+   factory week: ("day", date) or ("week", (year, week, [dates]))."""
+   off = week_offset(week_start)
+   out, cur, key = [], [], None
+   for d in days:
+      k = iso_year_week(d, off)
+      if key is not None and k != key:
+         out.append(("week", (key[0], key[1], cur)))
+         cur = []
+      key = k
+      out.append(("day", d))
+      cur.append(d)
+   if cur:
+      out.append(("week", (key[0], key[1], cur)))
+   return out
+
+
+def this_week_days(days, week_start, today=None):
+   """The days of `days` that fall in the factory week of `today`."""
+   off = week_offset(week_start)
+   k = iso_year_week(today or datetime.date.today(), off)
+   return [d for d in days if iso_year_week(d, off) == k]
