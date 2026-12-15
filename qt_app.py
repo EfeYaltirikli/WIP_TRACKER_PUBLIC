@@ -73,7 +73,16 @@ SETTINGS = ("settings", "Settings", "qt_page_settings", "Data & Settings")
 # The version under the name in the header (from v75 on: 2.0.1).
 #   x.y.Z  small fixes          x.Y.0  a middle-sized update
 #   X.0.0  a full renewal (interface or logic)
-VERSION = "2.5.1"
+VERSION = "2.6.0"
+# 2.6.0: how many pages the window is opening right now (nested opens
+# count), and whether a page is waiting for the background preparation -
+# then it must not pause (see show_page / wait_warm / start_warm)
+UI_OPENING = [0]
+WARM_WANTED = [0]
+
+
+def warm_should_pause():
+    return UI_OPENING[0] > 0 and WARM_WANTED[0] == 0
 
 
 def _for_pyinstaller():
@@ -449,6 +458,11 @@ class MainWindow(QMainWindow):
             # v71: the loading card goes up BEFORE the page is built
             ctx.busy(True, "Opening %s..." % title)
         t_pg = time.perf_counter()
+        # 2.6.0: the background preparation pauses while this page opens -
+        # unless it is one of the pages that waits for that preparation
+        pausing = need and (PAGES + [SETTINGS])[idx][0] not in self.WARM_PAGES
+        if pausing:
+            UI_OPENING[0] += 1
         try:
             if need and (PAGES + [SETTINGS])[idx][0] in self.WARM_PAGES:
                 # 2.1.1: MRB / B1000 need only the first part of the
@@ -474,6 +488,8 @@ class MainWindow(QMainWindow):
                               first=first, wait_s=t_b0 - t_pg, build_s=t_built - t_b0,
                               local_copy=bool(ctx.db._mirror.get("ok")))
         finally:
+            if pausing:
+                UI_OPENING[0] = max(0, UI_OPENING[0] - 1)
             if need:
                 ctx.busy(False)
                 if self.status_lbl.text().startswith("Opening "):
@@ -534,6 +550,12 @@ class MainWindow(QMainWindow):
                                         exclude_sold=True)
                 base_done.set()
                 for pk in fc_parts:
+                    # 2.6.0: steps aside while the window opens a page
+                    # (the two share one Python; at most 20 s, never for
+                    # the pages that wait for this preparation themselves)
+                    t_wait = time.monotonic()
+                    while warm_should_pause() and time.monotonic() - t_wait < 20.0:
+                        time.sleep(0.02)
                     an.analyze_all_time(pk)
             except Exception:
                 traceback.print_exc()
@@ -605,8 +627,18 @@ class MainWindow(QMainWindow):
         wip_core.invalidate_caches()
         ctx.db.forget_meta()
         ctx.db.forget_reads()
+        # 2.6.0: the analyzer's results are dropped HERE, before the
+        # background preparation starts filling it - Waterfall's reload
+        # used to empty it again a moment later, throwing away what the
+        # preparation had just worked out (and doing it twice)
+        if ctx.wf_an is not None:
+            ctx.wf_an._cache.clear()
         self.start_warm()
-        self.reload_all_pages(redraw_current=True)
+        self.keep_wf_cache = True
+        try:
+            self.reload_all_pages(redraw_current=True)
+        finally:
+            self.keep_wf_cache = False
         self.refresh_last_updated()
         self.status_lbl.setText("Data reloaded - another user updated the shared database.")
 
@@ -625,11 +657,15 @@ class MainWindow(QMainWindow):
         full=False: only for the first part (last places, floor positions),
         not for the Forecast routes after it."""
         base = getattr(self, "warm_base", None)
-        while self.warm is not None and self.warm.is_alive():
-            if not full and base is not None and base.is_set():
-                break
-            QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
-            self.warm.join(0.03)
+        WARM_WANTED[0] += 1                  # 2.6.0: no pausing while waited for
+        try:
+            while self.warm is not None and self.warm.is_alive():
+                if not full and base is not None and base.is_set():
+                    break
+                QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
+                self.warm.join(0.03)
+        finally:
+            WARM_WANTED[0] = max(0, WARM_WANTED[0] - 1)
 
     def reload_all_pages(self, redraw_current=False):
         self.drawn.clear()
@@ -907,6 +943,14 @@ def launch():
     ctx.prefs = prefs
     ctx.db = db
     ctx.wf_an = WFAnalyzer(db)
+    # 2.6.0 (user's choice, 15.12): the analyzer starts with the Waterfall
+    # page's own switches ("Remove clean ops", "One entry per op" - both on
+    # when the page opens).  Forecast reads this analyzer; it used to count
+    # with both OFF until Waterfall had been opened once in the session, so
+    # the same data gave two different forecasts.  Toggling them on the
+    # Waterfall page still changes Forecast, as before.
+    ctx.wf_an.set_exclude_clean(True)
+    ctx.wf_an.set_dedupe_ops(True)
     ctx.TH = qt_theme.theme(prefs.get("theme", "night"))
     ctx.hooks["startup_t0"] = t_start
     win = MainWindow()

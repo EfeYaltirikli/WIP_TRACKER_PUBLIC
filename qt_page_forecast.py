@@ -19,7 +19,7 @@ from wip_core import (ALL, WEEKDAY_NAMES, _hhmm, _mmhh, allowed_part_keys, capac
                       iso_year_week, week_offset, capacity_units_by_group, day_shift_hours,
                       forecast_load, manual_capacity, norm_text, read_rules,
                       save_shift_schedule, set_manual_capacity)
-from qt_widgets import (ctx, Splitter, Card, ModuleCard, DataTable, FilterBar, Toggle, Seg,
+from qt_widgets import (ctx, LazyRefresh, Splitter, Card, ModuleCard, DataTable, FilterBar, Toggle, Seg,
                         FlowLayout, MultiSelect, label, button, hbox, ZoomControl, IconButton,
                         ModuleGrid, page_layout, page_head, export_button, heat_color)
 from qt_forecast_tools import ToolNeedView
@@ -166,7 +166,9 @@ class Page(QWidget):
         self.manual_rows = {}
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
-        self.timer.timeout.connect(self.refresh)
+        # 2.6.0: not while the page is hidden (LazyRefresh)
+        self.lazy = LazyRefresh(self, self.refresh)
+        self.timer.timeout.connect(self.lazy)
         self.mtimer = QTimer(self)
         self.mtimer.setSingleShot(True)
         self.mtimer.timeout.connect(self.apply_manual)
@@ -361,6 +363,10 @@ class Page(QWidget):
             self.chips_lay.addWidget(c)
 
     # ---------------------------------------------------------------
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self.lazy.shown()        # 2.6.0: a redraw that waited while hidden
+
     def on_show(self):
         if not self.built:
             self.built = True

@@ -1,4 +1,4 @@
-WIP TRACKER 2.5.1 - YENI TASARIM (Qt / PySide6)
+WIP TRACKER 2.6.0 - YENI TASARIM (Qt / PySide6)
 =============================================
 
 Bu surum ekranlari bastan yeni tasarimla (Qt) kurar.  Veri, hesaplar ve
@@ -77,6 +77,43 @@ eski surumle yan yana calisabilir.
   qt_page_acc.py       Custom Analysis
   qt_page_settings.py  Data & Settings (ADMIN bolumu yalniz admin/co-admin)
 
+
+============================================================
+2.6.0  -  HIZ (ORTAK ALAN, YUKLEME, SAYFALAR) (15.12.2026)
+--------------------------------------------------------------------------------
+  * Ekranlar ve hesaplar DEGISMEDI (tum sayfalar 2.4.0 / 2.5.0 ile piksel
+    piksel ayni olculdu; tek bilincli istisna asagida "FORECAST").
+  * SIKISTIRILMIS KOPYA (paket): ortak veritabaninin yanina
+    "<veritabani adi>.wtpack" dosyasi konur (veritabaninin yaklasik
+    dortte biri).  Yerel kopyasi olmayan ya da veri degistikten sonra
+    yeni kopya alan bilgisayar once bu paketi okur: ag uzerinden 4 kat
+    daha az veri.  Paketi, veritabanini uzun yoldan ilk kopyalayan
+    bilgisayar arka planda yazar (ayni anda tek bilgisayar; ".claim"
+    dosyasi kisa sure gorunebilir).  Paket eski, yarim ya da bozuksa
+    kullanilmaz, eskisi gibi veritabaninin kendisi kopyalanir.
+    Kapatmak icin: ortam degiskeni WIP_PACKAGE=0.  Paket dosyasi
+    silinirse zarar yok, bir sonraki kopyada yeniden yazilir.
+  * KOPYALAMA: ortak dosya ayni anda 4 parca halinde okunur (agda
+    bekleme suresi azalir).
+  * VERI YUKLEME (RW): waterfall tablosu artik yuklemenin KENDI
+    islemi icinde yeniden kurulur - yeni yazilan satirlar agdan geri
+    okunmaz; veri surumu iki kez degil bir kez degisir (diger
+    bilgisayarlar bir kez kopyalar).  Yukleme sirasinda bellek payi
+    buyutulur (bilgisayarin RAM'inin en fazla dortte biri).  Waterfall
+    kurulamazsa satirlar yine yuklenir ve eskisi gibi uyari cikar.
+  * SAYFALAR: baska biri veri yukleyince, ekranda OLMAYAN B1000 /
+    Forecast / Custom sayfalari hemen yeniden cizilmez (pencere
+    donuyordu); sayfaya gecince cizilir.  Arka plan hazirligi siz
+    sayfa acarken bekler.  Ayni veri icin tekrar tekrar yapilan bazi
+    hesaplar hafizada tutulur (sonuclari ayni).
+  * FORECAST (kullanici karari): Forecast artik oturumun basindan
+    itibaren Waterfall'in iki anahtarini ("Remove clean ops", "One entry
+    per op" - ikisi de acik) kullanir.  Once Waterfall acilmadiysa
+    Forecast iki anahtar kapaliymis gibi sayiyordu; ayni veri iki
+    farkli sonuc veriyordu.  Waterfall'da anahtar degisirse Forecast
+    eskisi gibi onu izler.
+  * SURE KAYDI (2.5.1) devam ediyor: "WIP TRACKER TIMING.txt" artik
+    "package: ..." satirlarini da yazar.
 
 ============================================================
 2.5.1  -  SURE OLCUMU / TIMING LOG (15.12.2026)

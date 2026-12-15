@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, Q
 from wip_core import (WEEKDAY_NAMES, ACC_COLORS, ACC_FLAG_KINDS, acc_board, acc_check,
                       acc_delete, acc_load, acc_save, iso_year_week, norm_text, op_key,
                       route_step, save_prefs, short_part, week_bounds, week_offset)
-from qt_widgets import (ctx, Splitter, Card, ModuleCard, Toggle, FlowLayout, label, button, hbox,
+from qt_widgets import (ctx, LazyRefresh, Splitter, Card, ModuleCard, Toggle, FlowLayout, label, button, hbox,
                         page_layout, page_head, mix, analyses_export_dialog,
                         analyses_import_dialog)
 from qt_theme import FONT
@@ -523,7 +523,9 @@ class Page(QWidget):
         self.empty_text = "Pick an analysis."
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
-        self.timer.timeout.connect(self.refresh)
+        # 2.6.0: not while the page is hidden (LazyRefresh)
+        self.lazy = LazyRefresh(self, self.refresh)
+        self.timer.timeout.connect(self.lazy)
 
         outer = page_layout(self)
         # v69: the board and the editor (ED1) share the page - one at a time
@@ -788,6 +790,10 @@ class Page(QWidget):
         self.schedule()
 
     # ---- refresh ----
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self.lazy.shown()        # 2.6.0: a redraw that waited while hidden
+
     def on_show(self):
         if not self.built:
             self.built = True

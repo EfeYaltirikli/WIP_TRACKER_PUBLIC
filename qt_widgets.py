@@ -501,6 +501,45 @@ class ModuleCard(Card):
         return self.window is not None
 
 
+def page_in_view(page):
+    """2.6.0: is anything of this page on the screen - the page itself,
+    or one of its cards open in a window of its own?"""
+    try:
+        if page.isVisible():
+            return True
+        return any(c.detached for c in page.findChildren(ModuleCard))
+    except RuntimeError:
+        return False
+
+
+class LazyRefresh:
+    """2.6.0: a page's delayed redraw that waits while nothing of the page
+    is on the screen.  After someone else's upload every page is told to
+    redraw; the hidden ones used to do it at once, on the window's
+    thread, while the user looked at another page (B1000 and Forecast:
+    seconds of a frozen window).  Now a hidden page only remembers it, and
+    the redraw happens when the page is shown again - the same code on
+    the same data, just later."""
+
+    def __init__(self, page, fn):
+        self.page, self.fn, self.due = page, fn, False
+
+    def __call__(self):
+        if not page_in_view(self.page):
+            self.due = True
+            return
+        self.due = False
+        self.fn()
+
+    def shown(self):
+        """From the page's showEvent: a redraw that waited is done now
+        (on the next turn of the event loop, so an on_show that redraws
+        anyway can cancel it by stopping the page's timer)."""
+        if self.due:
+            self.due = False
+            self.page.timer.start(0)
+
+
 def relayout_up(w):
     """A widget changed its height: make every layout above it (card,
     splitter, module row, the page) take the new size at once - a module

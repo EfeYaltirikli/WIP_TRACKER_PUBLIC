@@ -767,7 +767,9 @@ class Page(QWidget):
 
     def reload(self):
         if self.built:
-            ctx.wf_an._cache.clear()
+            # 2.6.0: after someone's upload the window has already emptied it
+            if not getattr(ctx.window, "keep_wf_cache", False):
+                ctx.wf_an._cache.clear()
             self.bar.refresh_years(ctx.db.wf_years())
             self.cascade()
 

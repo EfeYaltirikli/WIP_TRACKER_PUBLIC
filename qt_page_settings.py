@@ -305,8 +305,10 @@ def _load_file(path, dataset=None, replace=True, skip_duplicates=True, log=None,
             sap_rows, sap_info = sap_read(path, sheet, hrow, day_first=True, log=say,
                                           progress=ctx.db.progress,
                                           table=(headers, rows, skipped_headers))
+        # 2.6.0: the waterfall table is rebuilt inside the import's own
+        # transaction (see Database.import_rw) - not read back over the share
         res = ctx.db.import_rw(sap_rows, replace=replace, day_first=True,
-                               skip_duplicates=skip_duplicates)
+                               skip_duplicates=skip_duplicates, rebuild=True)
         try:
             m = (sap_info or {}).get("mapping") or {}
             ctx.db.set_meta("sap_missing_cols", [
@@ -384,9 +386,13 @@ def _load_file(path, dataset=None, replace=True, skip_duplicates=True, log=None,
                                                        fmt_hour(ctx.db.max_rw_hour())))
         try:
             _wf_records, wf_issues = wf_canonical_from_sap(sap_rows)
-            with wip_core.tstep("upload: waterfall rebuild", network=ctx.db.on_network) as ts:
-                wf_n = ctx.db.wf_rebuild_part_data()
-                ts.info["rows"] = wf_n
+            if res.get("wf_rows") is not None:
+                wf_n = res["wf_rows"]
+            else:
+                with wip_core.tstep("upload: waterfall rebuild",
+                                    network=ctx.db.on_network) as ts:
+                    wf_n = ctx.db.wf_rebuild_part_data()
+                    ts.info["rows"] = wf_n
             say("WATERFALL PART DATA  %d canonical rows from %d read" % (wf_n, len(sap_rows)))
             try:
                 with wip_core.tstep("upload: x rule check"):

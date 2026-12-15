@@ -631,6 +631,27 @@ def seq_key(value):
    route lines, two standard times and two queues where the shop has
    one.
    """
+   # 2.6.0: memoised like op_key - a pure function asked the same few
+   # values hundreds of thousands of times per page (keyed by type too,
+   # so 1, 1.0 and True stay apart exactly as before)
+   try:
+       k = (type(value), value)
+       hit = _SEQ_KEY_CACHE.get(k, _MISSING)
+   except TypeError:
+       return _seq_key(value)
+   if hit is _MISSING:
+       hit = _seq_key(value)
+       if len(_SEQ_KEY_CACHE) > 100000:
+           _SEQ_KEY_CACHE.clear()
+       _SEQ_KEY_CACHE[k] = hit
+   return hit
+
+
+_SEQ_KEY_CACHE = {}
+_STEP_KEY_CACHE = {}
+
+
+def _seq_key(value):
    t = norm_text(value)
    if not t:
        return ""
@@ -654,9 +675,20 @@ def step_key(op, seq=None):
    Sequences ARE in route order (v62): 280/0 -> 280/2 -> 280/7, each one
    a step of its own, closed by its own X like any other.
    """
-   o = op_key(op)
-   q = seq_key(seq)
-   return ("%s/%s" % (o, q)) if q else o
+   try:
+       k = (type(op), op, type(seq), seq)
+       hit = _STEP_KEY_CACHE.get(k, _MISSING)
+   except TypeError:
+       hit, k = _MISSING, None
+   if hit is _MISSING:
+       o = op_key(op)
+       q = seq_key(seq)
+       hit = ("%s/%s" % (o, q)) if q else o
+       if k is not None:
+           if len(_STEP_KEY_CACHE) > 100000:
+               _STEP_KEY_CACHE.clear()
+           _STEP_KEY_CACHE[k] = hit
+   return hit
 
 
 def split_step(value):
@@ -2328,6 +2360,48 @@ class tstep:
       return False
 
 
+def physical_ram_bytes():
+   """This computer's memory, or 0 when it cannot be told."""
+   try:
+      if sys.platform.startswith("win"):
+         import ctypes
+
+         class MEMSTAT(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+         m = MEMSTAT()
+         m.dwLength = ctypes.sizeof(MEMSTAT)
+         if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
+            return int(m.ullTotalPhys)
+         return 0
+      return int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
+   except Exception:
+      return 0
+
+
+def bulk_cache_kb(db_path):
+   """The page cache for a big import, in KiB: the database's size and a
+   half (room for what is rewritten), at most a quarter of the memory and
+   at most 1.5 GB; never below the usual 256 MB.  A 32-bit Python keeps
+   the usual."""
+   base = 262144
+   if sys.maxsize <= 2 ** 32:
+      return base
+   try:
+      want = int(os.path.getsize(db_path) * 1.5 / 1024)
+   except OSError:
+      return base
+   ram = physical_ram_bytes()
+   cap = min(1536 * 1024, (ram // 4 // 1024) if ram else 512 * 1024)
+   return max(base, min(want, cap))
+
+
 def file_mb(path):
    try:
       return round(os.path.getsize(path) / 1048576.0, 1)
@@ -2525,19 +2599,337 @@ def _mirror_read(fi, pos, size):
    return bytes(out)
 
 
+MIRROR_READERS = 4                 # 2.6.0: requests in flight at once
+MIRROR_CHUNK = 4 * 1024 * 1024
+
+
+def _parallel_chunks(src, size, raw=True):
+   """2.6.0: the file `src` read front to back, in order, as a series of
+   byte strings - but with several requests in flight at once.  Over SMB
+   each request waits a network round trip; one reader at a time spends
+   most of the copy waiting.  Every worker has its own handle (opened
+   before the first byte is read); at most MIRROR_READERS * 2 chunks are
+   held in memory.  `raw`: the file is the live database (the bytes
+   SQLite locks are read around, see _mirror_read)."""
+   import collections
+   from concurrent.futures import ThreadPoolExecutor
+   n = max(1, MIRROR_READERS)
+   handles = [open(src, "rb") for _ in range(n)]
+   free = collections.deque(handles)
+   lock = threading.Lock()
+
+   def read(pos):
+      with lock:
+         fi = free.popleft()
+      try:
+         if raw:
+            return _mirror_read(fi, pos, MIRROR_CHUNK)
+         fi.seek(pos)
+         return fi.read(MIRROR_CHUNK)
+      finally:
+         with lock:
+            free.append(fi)
+
+   try:
+      at = 0                       # the offset after the last byte given out
+      with ThreadPoolExecutor(max_workers=n, thread_name_prefix="copy") as ex:
+         pending = collections.deque()
+         pos = 0
+         while pos < size or pending:
+            while pos < size and len(pending) < n * 2:
+               pending.append((pos, ex.submit(read, pos)))
+               pos += MIRROR_CHUNK
+            p0, fut = pending.popleft()
+            buf = fut.result()
+            if p0 != at:
+               # an earlier chunk came back short (the file shrank):
+               # the bytes would not line up - the copy is refused
+               raise OSError("the file changed size while it was read")
+            if buf:
+               at += len(buf)
+               yield buf
+      # whatever the file grew by after `size` was taken (the live
+      # database can be extended by a writer): read on to its end
+      fi = handles[0]
+      while True:
+         buf = (_mirror_read(fi, at, MIRROR_CHUNK) if raw
+                else (fi.seek(at), fi.read(MIRROR_CHUNK))[1])
+         if not buf:
+            break
+         at += len(buf)
+         yield buf
+   finally:
+      for fi in handles:
+         try:
+            fi.close()
+         except OSError:
+            pass
+
+
 def _mirror_copy_file(src, dst, st):
    size = max(1, os.path.getsize(src))
    done = 0
-   step = 8 * 1024 * 1024
-   with open(src, "rb") as fi, open(dst, "wb") as fo:
-      while True:
-         buf = _mirror_read(fi, done, step)
-         if not buf:
-            break
+   with open(dst, "wb") as fo:
+      for buf in _parallel_chunks(src, size, raw=True):
          fo.write(buf)
          done += len(buf)
          st["pct"] = min(99, int(done * 100 / size))
    return done
+
+
+# =====================================================================
+#  2.6.0: THE DATA PACKAGE
+#  A copy of the database, compressed (about a quarter of its size),
+#  kept next to the shared file as "<name>.wtpack".  A computer that
+#  needs a local copy reads the package instead of the database itself:
+#  four times fewer bytes over the network.
+#
+#  It is only a shortcut.  Its header carries the data stamp it holds
+#  (_mirror_stamp), the size and a checksum of the database inside; it is
+#  used only when that stamp is the share's stamp right now, and the
+#  unpacked file must match the size and the checksum and pass
+#  mirror_verify like any copy.  Anything else - no package, an old one,
+#  a damaged one, a share that refuses it - and the database itself is
+#  copied exactly as before.
+#
+#  Who writes it: the first computer that had to copy the database itself
+#  (after an upload, or the very first time), once its copy is verified,
+#  in the background.  The others then get the package.
+# =====================================================================
+PACKAGE_EXT = ".wtpack"
+PACKAGE_MAGIC = b"WTPACK1\n"
+PACKAGE_LEVEL = 3
+PACKAGE_MIN_BYTES = 8 * 1024 * 1024   # a small database is copied as it is
+PACKAGE_ON = os.environ.get("WIP_PACKAGE", "1") != "0"
+
+
+def package_path(shared_path):
+   return shared_path + PACKAGE_EXT
+
+
+def package_header(path):
+   """(header dict, offset of the compressed data) or (None, 0)."""
+   try:
+      with open(path, "rb") as f:
+         if f.read(len(PACKAGE_MAGIC)) != PACKAGE_MAGIC:
+            return None, 0
+         n = int.from_bytes(f.read(4), "big")
+         if not 0 < n < 1 << 20:
+            return None, 0
+         head = json.loads(f.read(n).decode("utf-8"))
+         if not isinstance(head, dict):
+            return None, 0
+         return head, len(PACKAGE_MAGIC) + 4 + n
+   except (OSError, ValueError):
+      return None, 0
+
+
+def _stamp_key(stamp):
+   """A stamp as it reads after a JSON round trip (tuples become lists,
+   numbers stay numbers) - so a stamp read now and one stored in a
+   header compare equal when they hold the same data."""
+   return json.loads(json.dumps(list(stamp), default=str))
+
+
+def package_unpack(pkg, dst, st, want_stamp):
+   """The package's database written to `dst`.  Returns the package's
+   stamp, or raises (the caller then copies the database itself)."""
+   import zlib
+   head, off = package_header(pkg)
+   if head is None:
+      raise ValueError("no package")
+   if _stamp_key(head.get("stamp") or []) != _stamp_key(want_stamp):
+      raise ValueError("the package holds older data")
+   total = os.path.getsize(pkg)
+   size = int(head.get("size") or 0)
+   z = zlib.decompressobj()
+   try:
+      _unpack_into(pkg, dst, st, z, off, total, size, head)
+   except zlib.error as e:
+      _PACKAGE_BAD.add(_package_id(head))
+      raise ValueError("the package is damaged (%s)" % e)
+   return head["stamp"]
+
+
+def _unpack_into(pkg, dst, st, z, off, total, size, head):
+   import zlib
+   want_crc = int(head.get("crc32") or 0)
+   crc, out_n, got = 0, 0, 0
+   with open(dst, "wb") as fo:
+      first = True
+      for buf in _parallel_chunks(pkg, total, raw=False):
+         got += len(buf)
+         if first:
+            buf = buf[off:]
+            first = False
+         # bounded output per call: a package that unpacks to far more
+         # than it is never holds more than a few MB in memory
+         while buf:
+            data = z.decompress(buf, MIRROR_CHUNK)
+            buf = z.unconsumed_tail
+            if data:
+               fo.write(data)
+               crc = zlib.crc32(data, crc)
+               out_n += len(data)
+               if out_n > size:
+                  _PACKAGE_BAD.add(_package_id(head))
+                  raise ValueError("the package is larger than it says")
+         st["pct"] = min(99, int(got * 100 / max(1, total)))
+      data = z.flush()
+      if data:
+         fo.write(data)
+         crc = zlib.crc32(data, crc)
+         out_n += len(data)
+   if not z.eof or out_n != size or (crc & 0xFFFFFFFF) != want_crc:
+      _PACKAGE_BAD.add(_package_id(head))
+      raise ValueError("the package is incomplete or damaged")
+   return head["stamp"]
+
+
+# packages found damaged by this program: not "already there" when the
+# next copy comes to write one (they would never be replaced otherwise)
+_PACKAGE_BAD = set()
+
+
+def _package_id(head):
+   return json.dumps([head.get("stamp"), head.get("size"), head.get("crc32"),
+                      head.get("made"), head.get("by")], default=str)
+
+
+def package_publish(local_copy, stamp, shared_path, live_stamp=None):
+   """Packs a verified local copy (holding `stamp`) and puts it next to
+   the shared file.  Never raises; returns what happened, for the log."""
+   import zlib
+   if not PACKAGE_ON:
+      return "off"
+   pkg = package_path(shared_path)
+   try:
+      if os.path.getsize(local_copy) < PACKAGE_MIN_BYTES:
+         return "small"
+      if _package_current(pkg, stamp):
+         return "already there"
+   except OSError as e:
+      return "skipped: %s" % e
+   # ONE computer packs at a time: after an upload every open copy needs
+   # new data, and each of them used to pack and write its own.  The claim
+   # file is also the test that this account may write there at all -
+   # before a whole database is compressed for nothing.
+   claim = pkg + ".claim"
+   token = "%s|%d|%.3f" % (_timing_host(), os.getpid(), time.time())
+   try:
+      with open(claim, "r", encoding="utf-8") as f:
+         held = f.read(200)
+      try:
+         at = float(held.rsplit("|", 1)[1])
+      except (IndexError, ValueError):
+         at = 0.0
+      # fresh by the claim's own clock or by the share's: somebody packs
+      if min(abs(time.time() - at), abs(time.time() - os.path.getmtime(claim))) \
+            < PACKAGE_CLAIM_SECS:
+         return "another computer is packing"
+      os.remove(claim)                 # left by a program that stopped
+   except OSError:
+      pass
+   try:
+      fd = os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+      os.write(fd, token.encode("utf-8", "replace"))
+      os.close(fd)
+   except OSError as e:
+      return "skipped: %s" % e
+   try:
+      return _package_publish(local_copy, stamp, pkg, live_stamp)
+   finally:
+      # only our own claim is taken away
+      try:
+         with open(claim, "r", encoding="utf-8") as f:
+            mine = f.read(200) == token
+         if mine:
+            os.remove(claim)
+      except OSError:
+         pass
+
+
+PACKAGE_CLAIM_SECS = 600
+
+
+def _package_current(pkg, stamp):
+   """A sound package of this data is already there."""
+   head, _off = package_header(pkg)
+   return (head is not None
+           and _stamp_key(head.get("stamp") or []) == _stamp_key(stamp)
+           and _package_id(head) not in _PACKAGE_BAD)
+
+
+def _package_publish(local_copy, stamp, pkg, live_stamp):
+   import zlib
+   tag = "%s_%d_%d" % (re.sub(r"[^A-Za-z0-9]", "", _timing_host())[:12], os.getpid(),
+                       int(time.time() * 1000) % 100000000)
+   # not named like the copies: _mirror_cleanup would remove it mid-pack
+   folder = os.path.dirname(local_copy)
+   tmp_local = os.path.join(folder, "_packing_%s.tmp" % os.path.basename(local_copy))
+   for where, starts in ((folder, "_packing_"),
+                         (os.path.dirname(pkg) or ".", os.path.basename(pkg) + ".")):
+      # what an earlier pack left behind (the program closed meanwhile)
+      try:
+         for n in os.listdir(where):
+            q = os.path.join(where, n)
+            if (n.startswith(starts) and n.endswith(".tmp")
+                  and time.time() - os.path.getmtime(q) > 3600):
+               os.remove(q)
+      except OSError:
+         pass
+   tmp_share = "%s.%s.tmp" % (pkg, tag)
+   try:
+      t0 = time.perf_counter()
+      crc, size = 0, 0
+      z = zlib.compressobj(PACKAGE_LEVEL)
+      with open(local_copy, "rb") as fi, open(tmp_local, "wb") as fo:
+         while True:
+            buf = fi.read(MIRROR_CHUNK)
+            if not buf:
+               break
+            crc = zlib.crc32(buf, crc)
+            size += len(buf)
+            data = z.compress(buf)
+            if data:
+               fo.write(data)
+         fo.write(z.flush())
+      pack_s = time.perf_counter() - t0
+      head = json.dumps({"stamp": _stamp_key(stamp), "size": size,
+                         "crc32": crc & 0xFFFFFFFF, "level": PACKAGE_LEVEL,
+                         "made": datetime.datetime.now().isoformat(timespec="seconds"),
+                         "by": _timing_host()}).encode("utf-8")
+      if _package_current(pkg, stamp):
+         return "already there"        # written by another computer meanwhile
+      t1 = time.perf_counter()
+      with open(tmp_local, "rb") as fi, open(tmp_share, "wb") as fo:
+         fo.write(PACKAGE_MAGIC)
+         fo.write(len(head).to_bytes(4, "big"))
+         fo.write(head)
+         while True:
+            buf = fi.read(MIRROR_CHUNK)
+            if not buf:
+               break
+            fo.write(buf)
+      # the share's data moved on while this was packed: not worth having
+      if live_stamp is not None:
+         now = live_stamp()
+         if _stamp_key(now) != _stamp_key(stamp):
+            raise RuntimeError("the data changed meanwhile")
+      os.replace(tmp_share, pkg)
+      tlog("package: published", time.perf_counter() - t0, mb=round(size / 1048576.0, 1),
+           packed_mb=file_mb(pkg), pack_s=pack_s, write_s=time.perf_counter() - t1)
+      return "published"
+   except Exception as e:
+      tlog("package: not published", None, why=str(e)[:100].replace("\n", " "))
+      return "not published: %s" % e
+   finally:
+      for p in (tmp_local, tmp_share):
+         try:
+            if os.path.exists(p):
+               os.remove(p)
+         except OSError:
+            pass
 
 
 def mirror_make(shared_path, dst, st, wal=False):
@@ -2596,6 +2988,28 @@ def mirror_make(shared_path, dst, st, wal=False):
                why = "the shared file is busy"
                time.sleep(1.0)
                continue
+            if _try == 0 and PACKAGE_ON and os.path.exists(package_path(shared_path)):
+               try:
+                  st["msg"] = "reading the compressed copy"
+                  package_unpack(package_path(shared_path), dst, st, a)
+                  # the same rule as the long way: the share's stamp the
+                  # same after the read and once more a moment later
+                  b = stamp()
+                  time.sleep(MIRROR_SETTLE)
+                  c = stamp()
+                  if not (a == b == c):
+                     raise ValueError("the data was being changed")
+                  st["msg"] = ""
+                  return "package", a
+               except Exception as e:
+                  tlog("package: not used", None, why=str(e)[:100].replace("\n", " "))
+                  st.update(msg="", pct=0)
+                  if os.path.exists(dst):
+                     os.remove(dst)
+                  if "being changed" in str(e):
+                     # the data moved: read the stamp anew before the long copy
+                     why = "the data was being changed while it was copied"
+                     continue
             c1 = _mirror_counter(shared_path)
             _mirror_copy_file(shared_path, dst, st)
             b = stamp()
@@ -2986,6 +3400,8 @@ class Database:
                tlog("local copy: made", time.time() - t0, how=how, mb=round(mb, 1),
                     copy_s=copy_s, verify_s=verify_s,
                     mb_per_s=(mb / copy_s if copy_s > 0 else "?"))
+               if how == "copy":
+                  self._package_later(final, stamp)
            except Exception as e:
                st["error"] = str(e)[:200]
                tlog("local copy: FAILED", time.time() - t0,
@@ -3009,6 +3425,27 @@ class Database:
        else:
            th = threading.Thread(target=job, name="local-copy", daemon=True)
            st["thread"] = th
+           th.start()
+
+   def _package_later(self, local_copy, stamp):
+       """2.6.0: the copy just made the long way is packed and put next to
+       the shared file for the other computers (THE DATA PACKAGE), in its
+       own background thread."""
+       shared = self.path
+
+       def live():
+           c = sqlite3.connect(shared, timeout=20)
+           try:
+               return with_lock_retry(lambda: _mirror_stamp(c), seconds=30.0)
+           finally:
+               c.close()
+
+       def job():
+           package_publish(local_copy, stamp, shared, live_stamp=live)
+
+       if PACKAGE_ON:
+           th = threading.Thread(target=job, name="package", daemon=True)
+           self._mirror["pack_thread"] = th
            th.start()
 
    def mirror_check(self):
@@ -3649,6 +4086,50 @@ class Database:
        when it sees this move, so it must only be used for changes that
        really do alter what an analysis would produce."""
        self.set_meta("data_version", (self.data_version() or 0) + 1)
+       self._version_moved()
+
+   def _bump_in_txn(self, upload=False):
+       """2.6.0: the new data version (and, for an upload, the upload
+       time) written INSIDE the write that changes the data, before its
+       commit - so the data and its stamp land together.  Written after
+       the commit (bump_version), a program closing in between left new
+       data on the share under the old stamp, and a local copy or package
+       of the old data then passed for the new one.  Follow the commit
+       with _after_bump()."""
+       r = self.conn.execute(
+           "SELECT value FROM meta WHERE key='data_version'").fetchone()
+       try:
+           dv = int(json.loads(r[0])) if r and r[0] is not None else 0
+       except (TypeError, ValueError):
+           dv = 0
+       pairs = [("data_version", dv + 1)]
+       if upload:
+           pairs.append(("last_upload_at",
+                         datetime.datetime.now().isoformat(timespec="seconds")))
+       for k, v in pairs:
+           self.conn.execute(
+               "INSERT INTO meta (key,value) VALUES (?,?) "
+               "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+               (k, json.dumps(v, ensure_ascii=False)))
+
+   def _after_bump(self, upload=False):
+       """After the commit of a write that used _bump_in_txn: what
+       bump_version (+ note_upload) did besides the writes themselves."""
+       self.forget_meta()
+       self._version_moved()
+       if upload:
+           # note_upload's write of last_upload_at (not a live key) also
+           # told the other copies that a setting moved
+           try:
+               self.set_meta("settings_version",
+                             (self.get_meta("settings_version", 0) or 0) + 1,
+                             _bump=False)
+           except sqlite3.Error:
+               pass
+
+   def _version_moved(self):
+       """What follows a new data version on this copy (bump_version, or
+       2.6.0: an import that wrote the version inside its own commit)."""
        # 2.2.0: the local copy holds the data as it was before this change
        st = self.__dict__.get("_mirror")
        if st is not None and st["enabled"]:
@@ -3891,9 +4372,26 @@ class Database:
            "UPDATE rw SET iso_year=?, iso_week=? WHERE rw_date=?", params)
        n = self.conn.execute(
            "SELECT COUNT(*) FROM rw WHERE rw_date IS NOT NULL").fetchone()[0]
-       self.set_meta("week_applied", self.week_start())
+       # 2.6.0: the new week numbers, "week_applied" and the new data
+       # version in ONE commit (set_meta committed the UPDATE on its own,
+       # before the version moved)
+       raw = json.dumps(self.week_start(), ensure_ascii=False)
+       old = self.conn.execute(
+           "SELECT value FROM meta WHERE key='week_applied'").fetchone()
+       changed = old is None or old[0] != raw
+       if changed and not self.read_only:
+           self.conn.execute("INSERT INTO meta (key,value) VALUES ('week_applied',?) "
+                             "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (raw,))
+       self._bump_in_txn()
        self.conn.commit()
-       self.bump_version()
+       self._after_bump()
+       if changed and not self.read_only:
+           # what set_meta did for a setting that moved
+           try:
+               self.set_meta("settings_version",
+                             (self.get_meta("settings_version", 0) or 0) + 1, _bump=False)
+           except sqlite3.Error:
+               pass
        return n
 
 
@@ -4071,8 +4569,9 @@ class Database:
                self.conn.execute("DELETE FROM %s" % extra)
                self.conn.execute("DELETE FROM sqlite_sequence WHERE name=?", (extra,))
            self.conn.execute("DELETE FROM sqlite_sequence WHERE name='rw'")
+       self._bump_in_txn()
        self.conn.commit()
-       self.bump_version()
+       self._after_bump()
 
    def clear_all(self):
        for t in ("comp", "parts", "rw", "shipment"):
@@ -4097,6 +4596,7 @@ class Database:
                    " comp=excluded.comp",
                    (code, clean_str(r.get("wc_name")), clean_str(r.get("comp")) or UNKNOWN))
                n += 1
+           self._bump_in_txn(upload=True)
            self.txn_commit()
        except BaseException:
            # An import that throws must not leave the transaction
@@ -4104,8 +4604,7 @@ class Database:
            # until this copy was closed.
            self.txn_rollback()
            raise
-       self.bump_version()
-       self.note_upload()
+       self._after_bump(upload=True)
        return {"loaded": n, "skipped": 0, "duplicates": 0, "no_date": 0,
                "ops": 0, "removed": 0}
 
@@ -4129,6 +4628,7 @@ class Database:
                    (pn, norm_text(pn), clean_str(r.get("part_group")),
                     clean_str(r.get("engineer")).upper()))
                n += 1
+           self._bump_in_txn(upload=True)
            self.txn_commit()
        except BaseException:
            # An import that throws must not leave the transaction
@@ -4136,8 +4636,7 @@ class Database:
            # until this copy was closed.
            self.txn_rollback()
            raise
-       self.bump_version()
-       self.note_upload()
+       self._after_bump(upload=True)
        return {"loaded": n, "skipped": 0, "duplicates": 0, "no_date": 0,
                "ops": 0, "removed": 0}
 
@@ -4188,6 +4687,7 @@ class Database:
                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                "ON CONFLICT(row_hash) DO NOTHING", rows_to_insert)
            after = self.conn.execute("SELECT COUNT(*) n FROM shipment").fetchone()["n"]
+           self._bump_in_txn(upload=True)
            self.txn_commit()
        except BaseException:
            # An import that throws must not leave the transaction
@@ -4195,8 +4695,7 @@ class Database:
            # until this copy was closed.
            self.txn_rollback()
            raise
-       self.bump_version()
-       self.note_upload()
+       self._after_bump(upload=True)
        return {"loaded": after - before, "skipped": skipped,
                "duplicates": n - (after - before), "no_date": no_date,
                "ops": 0, "removed": 0}
@@ -4299,11 +4798,26 @@ class Database:
                self.conn.execute("PRAGMA synchronous = OFF")
        except Exception:
            pass
+       # 2.6.0: room for the whole import in memory.  A transaction bigger
+       # than the page cache spills half-way pages to the file (on the
+       # share: extra network writes, and the journal synced for each
+       # spill), and the waterfall rebuild then reads them back across the
+       # network.  A ceiling, taken only as it is used; restored after.
+       try:
+           kb = bulk_cache_kb(self.path)
+           if kb > 262144:
+               self.conn.execute("PRAGMA cache_size = -%d" % kb)
+       except Exception:
+           pass
 
    def end_bulk(self):
        try:
            self.conn.commit()
            self.conn.execute("PRAGMA synchronous = NORMAL")
+       except Exception:
+           pass
+       try:
+           self.conn.execute("PRAGMA cache_size = -262144")
        except Exception:
            pass
 
@@ -4313,7 +4827,8 @@ class Database:
        except Exception:
            return DEFAULT_MAX_RW_HOUR
 
-   def import_rw(self, records, replace=False, day_first=False, skip_duplicates=True):
+   def import_rw(self, records, replace=False, day_first=False, skip_duplicates=True,
+                 rebuild=False):
        """
        Splits one SAP export into three groups.
 
@@ -4339,6 +4854,15 @@ class Database:
 
        Rows are collected in memory and written with executemany in chunks;
        one statement per row is what made a 350,000 row file take minutes.
+
+       2.6.0 rebuild=True: the waterfall's per-operation table is rebuilt
+       INSIDE this same transaction (the same _wf_rebuild_part_data as
+       wf_rebuild_part_data).  On the share that matters: the rows it
+       reads are the ones just written, still in this connection's memory,
+       so they are not read back across the network; the data version
+       moves once instead of twice (one new local copy everywhere, not
+       two); and nobody ever sees new rows with the old waterfall.  The
+       result carries "wf_rows".
        """
        # What to clear is worked out here but NOT done here: the delete and
        # the insert have to land together, or everybody else on the share
@@ -4484,10 +5008,38 @@ class Database:
                "INSERT INTO meta (key,value) VALUES (?,?) "
                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                ("week_applied", json.dumps(self.week_start())))
-           # 2.1.4: wf_part_data is now behind rw/ops until it is rebuilt
-           self.conn.execute(
-               "INSERT OR REPLACE INTO meta (key,value) VALUES ('partdata_pending',?)",
-               (json.dumps(stamp),))
+           wf_rows, wf_s = None, 0.0
+           if rebuild:
+               # in a savepoint: should the rebuild fail, the rows still
+               # land and the waterfall is left pending exactly as before
+               _tw = time.perf_counter()
+               self.conn.execute("SAVEPOINT wf_inline")
+               try:
+                   wf_rows = self._wf_rebuild_part_data()
+                   self.conn.execute("DELETE FROM meta WHERE key IN "
+                                     "('partdata_pending', 'partdata_rebuild_failed')")
+                   self.conn.execute("RELEASE wf_inline")
+               except Exception:
+                   # SQLite may have rolled the whole transaction back by
+                   # itself (disk full, I/O error): no savepoint is left -
+                   # the real error is the one to report
+                   if not getattr(self.conn, "_real", self.conn).in_transaction:
+                       raise
+                   self.conn.execute("ROLLBACK TO wf_inline")
+                   self.conn.execute("RELEASE wf_inline")
+                   wf_rows = None
+               wf_s = time.perf_counter() - _tw
+           if wf_rows is None:
+               # 2.1.4: wf_part_data is now behind rw/ops until it is rebuilt
+               self.conn.execute(
+                   "INSERT OR REPLACE INTO meta (key,value) VALUES ('partdata_pending',?)",
+                   (json.dumps(stamp),))
+           # 2.6.0: the data version and the upload time move IN THIS
+           # COMMIT, together with the rows.  They used to be written just
+           # after it - a window in which the new rows were on the share
+           # under the old stamp (a computer copying then took them for
+           # the old data; the program closing then left it so).
+           self._bump_in_txn(upload=True)
            _t.append(time.perf_counter())
            self.txn_commit()
            _t.append(time.perf_counter())
@@ -4496,18 +5048,25 @@ class Database:
            raise
        finally:
            self.end_bulk()
-       self.bump_version()
-       self.note_upload()
+       # what bump_version + note_upload did after the commit, minus the
+       # writes already made above: this copy follows the new version and
+       # the other copies are told a setting moved (note_upload's write of
+       # last_upload_at used to do that)
+       self._after_bump(upload=True)
        _t.append(time.perf_counter())
        tlog("upload: rw write to database", _t[-1] - _t[0],
             rows=len(records), rw=len(rw_batch), ops=len(ops_batch),
             mode=("replace" if wipe_all else "add %d days" % len(wipe_days)),
             network=self.on_network, lock_wait_s=_t[1] - _t[0],
             delete_s=_t[2] - _t[1], prepare_s=_t[3] - _t[2],
-            insert_s=_t[4] - _t[3], commit_s=_t[5] - _t[4],
-            version_s=_t[6] - _t[5], db_mb=file_mb(self.path))
-       return {"loaded": loaded, "skipped": skipped, "duplicates": dup,
-               "no_date": no_date, "ops": ops_loaded, "removed": removed}
+            insert_s=_t[4] - _t[3] - wf_s, waterfall_s=wf_s, commit_s=_t[5] - _t[4],
+            version_s=_t[6] - _t[5], db_mb=file_mb(self.path),
+            with_waterfall=bool(rebuild))
+       out = {"loaded": loaded, "skipped": skipped, "duplicates": dup,
+              "no_date": no_date, "ops": ops_loaded, "removed": removed}
+       if rebuild:
+           out["wf_rows"] = wf_rows
+       return out
 
    # -- operation lookup -------------------------------------------------
    def cause_op_index(self, serial_keys=None, wanted_pairs=None):
@@ -5932,6 +6491,7 @@ class Database:
                n = self._wf_rebuild_part_data()
                self.conn.execute("DELETE FROM meta WHERE key IN "
                                  "('partdata_pending', 'partdata_rebuild_failed')")
+               self._bump_in_txn()
                self.txn_commit()
            except BaseException:
                self.txn_rollback()
@@ -5940,7 +6500,7 @@ class Database:
        # A lock met half way (a big write spilling to the file needs it to
        # itself) rolls the attempt back and starts it again.
        n = with_lock_retry(once, seconds=WRITE_WAIT_SECONDS)
-       self.bump_version()
+       self._after_bump()
        return n
 
    def _wf_rebuild_part_data(self):
@@ -6077,9 +6637,9 @@ class Database:
                    (part_name, part_key, pos, m["op"], m["seq"], m["pred"],
                     m["desc"], m["std_hour"], m["wc_group"], m["active"]))
                n += 1
+       self._bump_in_txn(upload=True)
        self.conn.commit()
-       self.bump_version()
-       self.note_upload()
+       self._after_bump(upload=True)
        self._last_traveler_collapsed = collapsed
        return n
 
@@ -6257,8 +6817,9 @@ class Database:
                self.conn.execute(
                    "UPDATE wf_traveler SET active=? WHERE part_key=? AND op=?",
                    (1 if active else 0, part_key, key))
+       self._bump_in_txn()
        self.conn.commit()
-       self.bump_version()
+       self._after_bump()
 
    def wf_material_keys(self):
        return self._agg("wf_material_keys", lambda: [
@@ -6341,7 +6902,7 @@ class Database:
        (2.4.0).  The operation is the one the rework was booked on (G)."""
        ck = (self.__dict__.get("cache_id", id(self)), self.data_version(),
              part_key, "rw", USE_ENTRY_TIME)
-       hit = _PARTDATA_CACHE.get(ck)
+       hit = _partdata_get(ck)
        if hit is not None:
            return hit
        out = {}
@@ -6361,21 +6922,17 @@ class Database:
                    d = datetime.datetime(d.year, d.month, d.day)
                out.setdefault((r["sk"], _adim_sirasi(op_key(r["reject_op"]), 0)[0]),
                               []).append((d, r["rw_hour"] or 0.0))
-       _PARTDATA_CACHE[ck] = out
+       _partdata_put(ck, out)
        return out
 
    def wf_part_data_for(self, part_key):
        ck = (self.__dict__.get("cache_id", id(self)), self.data_version(), part_key,
              USE_ENTRY_TIME, STD_TOLERANCE)
-       hit = _PARTDATA_CACHE.get(ck)
+       hit = _partdata_get(ck)
        if hit is not None:
            return hit
        out = self._read_part_data(part_key)
-       # Two parts on screen at once is the most anybody does; this is a
-       # handful of lists, not a leak.
-       if len(_PARTDATA_CACHE) > 8:
-           _PARTDATA_CACHE.clear()
-       _PARTDATA_CACHE[ck] = out
+       _partdata_put(ck, out)
        return out
 
    def _read_part_data(self, part_key):
@@ -6571,13 +7128,15 @@ class Database:
 
    def wf_clear_traveler(self):
        self.conn.execute("DELETE FROM wf_traveler")
+       self._bump_in_txn()
        self.conn.commit()
-       self.bump_version()
+       self._after_bump()
 
    def wf_clear_part_data(self):
        self.conn.execute("DELETE FROM wf_part_data")
+       self._bump_in_txn()
        self.conn.commit()
-       self.bump_version()
+       self._after_bump()
 
    def close(self):
        """Closing must never be able to hang.
@@ -7116,6 +7675,7 @@ def invalidate_caches():
    _RESULT_CACHE.clear()
    _LIVE_CACHE.clear()
    _PARTDATA_CACHE.clear()
+   _SONWC_CACHE.clear()
 
 
 _WIP_CACHE = {}
@@ -7130,7 +7690,30 @@ _LIVE_CACHE = {}
 # times in one refresh (matrix, flow, wait ranking) and on a big export
 # that is a quarter of a second each.  Keyed on the data version, so it
 # can never hand back something stale.
-_PARTDATA_CACHE = {}
+_PARTDATA_CACHE = __import__("collections").OrderedDict()
+_PARTDATA_LOCK = threading.Lock()
+_SONWC_CACHE = {}
+# 2.6.0: the parts read last are kept, the oldest goes first, one at a
+# time.  It used to be emptied completely past 8 entries - and the
+# background preparation, which walks every Forecast part, emptied it
+# every few parts, dropping the part the user was looking at.
+PARTDATA_KEEP = 10
+
+
+def _partdata_get(ck):
+   with _PARTDATA_LOCK:
+      hit = _PARTDATA_CACHE.get(ck)
+      if hit is not None:
+         _PARTDATA_CACHE.move_to_end(ck)
+      return hit
+
+
+def _partdata_put(ck, out):
+   with _PARTDATA_LOCK:
+      _PARTDATA_CACHE[ck] = out
+      _PARTDATA_CACHE.move_to_end(ck)
+      while len(_PARTDATA_CACHE) > PARTDATA_KEEP:
+         _PARTDATA_CACHE.popitem(last=False)
 
 
 def wip_serial_keys(db, part_keys=None):
@@ -7712,9 +8295,16 @@ def live_positions(db, part_keys=None, d1=None, d2=None, exclude_sold=True):
                    "SELECT material, op_no, COALESCE(seq,'') AS seq, wc_code, "
                    "COUNT(*) n FROM ops WHERE wc_code<>'' "
                    "GROUP BY material, op_no, seq, wc_code ORDER BY n DESC")]
-   son_wc = {}
    _mats = sorted({r["material"] for r in rows if r["material"]})
-   for _i in range(0, len(_mats), 400):
+   # 2.6.0: the same answer for the same data and the same parts - kept
+   # (B1000's filters and the background preparation asked it again and
+   # again; on a real export about a second or two each time)
+   _ck = (db.__dict__.get("cache_id", id(db)), db.data_version(), tuple(_mats))
+   son_wc = _SONWC_CACHE.get(_ck)
+   _fill = son_wc is None
+   if _fill:
+       son_wc = {}
+   for _i in range(0, len(_mats) if _fill else 0, 400):
        _ch = _mats[_i:_i + 400]
        for q in db.rows(
                "SELECT serial_key, op_no, COALESCE(seq,'') AS seq, wc_code, "
@@ -7723,6 +8313,10 @@ def live_positions(db, part_keys=None, d1=None, d2=None, exclude_sold=True):
                "GROUP BY serial_key, op_no, seq" % ",".join("?" * len(_ch)),
                tuple(_ch)):
            son_wc[(q["serial_key"], step_key(q["op_no"], q["seq"]))] = q["wc_code"]
+   if _fill:
+       if len(_SONWC_CACHE) > 6:
+           _SONWC_CACHE.clear()
+       _SONWC_CACHE[_ck] = son_wc
    wc_of_op = {}
    for mat, op_no, seq, wc in db._agg("wc_of_op", _wc_rows):
        wc_of_op.setdefault((norm_text(mat), step_key(op_no, seq)), wc)
@@ -11616,9 +12210,18 @@ def _rota_bilgisi(route):
    sorted with, for each, the furthest position at or before it.  Held
    for the route object itself (the analyser hands the same list to every
    serial); a different list - even an equal one - is worked out anew."""
+   hit = _rota_kaydi(route)
+   return hit[2], hit[3]
+
+
+def _rota_kaydi(route):
+   """The cache entry behind _rota_bilgisi: (route, length, {step: pos},
+   (keys, best), [step of each pos], [operation number of each pos]).
+   2.6.0: the last two are what op_progress_for_route used to work out
+   again for every serial."""
    hit = _ROTA_BILGI.get(id(route))
    if hit is not None and hit[0] is route and hit[1] == len(route):
-       return hit[2], hit[3]
+       return hit
    adim = {route_step(c): i for i, c in enumerate(route)}
    sirali = sorted((_adim_sirasi(c["op"], c.get("seq")), i) for i, c in enumerate(route))
    keys, best, m = [], [], -1
@@ -11626,10 +12229,13 @@ def _rota_bilgisi(route):
        m = max(m, i)
        keys.append(k)
        best.append(m)
+   steps = [route_step(c) for c in route]
+   opnos = [_adim_sirasi(c["op"], 0)[0] for c in route]
    if len(_ROTA_BILGI) > 400:
        _ROTA_BILGI.clear()
-   _ROTA_BILGI[id(route)] = (route, len(route), adim, (keys, best))
-   return adim, (keys, best)
+   hit = (route, len(route), adim, (keys, best), steps, opnos)
+   _ROTA_BILGI[id(route)] = hit
+   return hit
 
 
 def op_progress_for_route(route, opmap, now=None):
@@ -11675,11 +12281,11 @@ def op_progress_for_route(route, opmap, now=None):
    """
    now = now or datetime.datetime.now()
    opmap = opmap or {}
-   rota_adim, rota_sira = _rota_bilgisi(route)
+   _r, _n, rota_adim, rota_sira, r_steps, r_opnos = _rota_kaydi(route)
 
    booked = sorted(rota_adim[k] for k in opmap if k in rota_adim)
    uretim = [i for i in booked
-             if _uretim_dt(opmap[route_step(route[i])])]
+             if _uretim_dt(opmap[r_steps[i]])]
 
    # A PRODUCTION booking against a step the traveler does not list still
    # proves the part got that far: it counts as having reached the last
@@ -11713,10 +12319,10 @@ def op_progress_for_route(route, opmap, now=None):
    # steps - an operation written as several SEQUENCES is worked in any
    # order - are each finished by their own X and hours.
    def opno(i):
-       return _adim_sirasi(route[i]["op"], 0)[0]
+       return r_opnos[i]
 
    def kayit(i):
-       return opmap.get(route_step(route[i]))
+       return opmap.get(r_steps[i])
    ileri_op = -1
    for k, rec in opmap.items():
        if _uretim_dt(rec):
@@ -11729,8 +12335,9 @@ def op_progress_for_route(route, opmap, now=None):
        if _uretim_dt(rec) and opno(i) < ileri_op:
            return True
        return x_closes(rec, route[i].get("std_hour"))
-   done = {i for i in booked if (i < here and opno(i) < opno(here)) or bitti(i)}
-   grup = [i for i in range(len(route)) if opno(i) == opno(here)]
+   op_here = r_opnos[here]
+   done = {i for i in booked if (i < here and r_opnos[i] < op_here) or bitti(i)}
+   grup = [i for i in range(len(route)) if r_opnos[i] == op_here]
    if len(grup) > 1 and opno(here) >= ileri_op:
        acik = [i for i in grup if i not in done and _uretim_dt(kayit(i))]
        bos = [i for i in grup if i not in done]
@@ -11743,7 +12350,7 @@ def op_progress_for_route(route, opmap, now=None):
 
    progress = {}
    for i in booked:
-       rec = opmap[route_step(route[i])]
+       rec = opmap[r_steps[i]]
        p = op_progress(rec.get("labour"), route[i].get("std_hour"),
                        rec.get("dt"), now)
        if p is None:

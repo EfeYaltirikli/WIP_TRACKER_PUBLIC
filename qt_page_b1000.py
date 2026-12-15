@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, Q
 from wip_core import (ALL, allowed_part_keys, capacity_of_items, live_positions, norm_text,
                       split_step, step_key, WORDS, short_part, time_mode_to_date_range,
                       work_centers_by_group, save_prefs)
-from qt_widgets import (ctx, Splitter, Card, DataTable, FilterBar, Toggle, Seg, label, button, hbox,
+from qt_widgets import (ctx, LazyRefresh, Splitter, Card, DataTable, FilterBar, Toggle, Seg, label, button, hbox,
                         IconButton, page_head, autofit_columns)
 from qt_theme import FONT
 import wip_layout_assets as LA
@@ -626,8 +626,10 @@ class Page(QWidget):
         self.undo_stack, self.redo_stack = [], []
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
-        self.timer.timeout.connect(lambda: self.refresh_live() if self.state["mode"] == "live"
-                                   else None)
+        # 2.6.0: not while the page is hidden (LazyRefresh)
+        self.lazy = LazyRefresh(self, lambda: self.refresh_live()
+                                if self.state["mode"] == "live" else None)
+        self.timer.timeout.connect(self.lazy)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(26, 18, 26, 14)
@@ -1756,6 +1758,10 @@ class Page(QWidget):
     def schedule(self):
         if self.built:
             self.timer.start(220)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self.lazy.shown()        # 2.6.0: a redraw that waited while hidden
 
     def on_show(self):
         if not self.built:
