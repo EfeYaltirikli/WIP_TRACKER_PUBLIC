@@ -16,6 +16,8 @@ import threading
 import time
 import traceback
 
+_T_PROC = time.perf_counter()        # 2.5.1: before Qt and wip_core are imported
+
 
 def _pyside_plugins_first():
     """2.4.0: point Qt at PySide6's OWN plugins before anything starts.
@@ -71,7 +73,7 @@ SETTINGS = ("settings", "Settings", "qt_page_settings", "Data & Settings")
 # The version under the name in the header (from v75 on: 2.0.1).
 #   x.y.Z  small fixes          x.Y.0  a middle-sized update
 #   X.0.0  a full renewal (interface or logic)
-VERSION = "2.5.0"
+VERSION = "2.5.1"
 
 
 def _for_pyinstaller():
@@ -446,12 +448,15 @@ class MainWindow(QMainWindow):
         if need:
             # v71: the loading card goes up BEFORE the page is built
             ctx.busy(True, "Opening %s..." % title)
+        t_pg = time.perf_counter()
         try:
             if need and (PAGES + [SETTINGS])[idx][0] in self.WARM_PAGES:
                 # 2.1.1: MRB / B1000 need only the first part of the
                 # preparation; only Forecast waits for every route
                 self.wait_warm(full=(PAGES + [SETTINGS])[idx][0] == "fc")
+            t_b0 = time.perf_counter()
             page = self.build_page(idx)
+            t_built = time.perf_counter()
             self.stack.setCurrentIndex(idx)
             self.rail.set_current(idx)
             if idx in self.theme_due:            # the theme changed while it was hidden
@@ -464,6 +469,10 @@ class MainWindow(QMainWindow):
                 except Exception:
                     traceback.print_exc()
                     self.status_lbl.setText("Could not draw this page - see the console.")
+            if need:
+                wip_core.tlog("page: " + title, time.perf_counter() - t_pg,
+                              first=first, wait_s=t_b0 - t_pg, build_s=t_built - t_b0,
+                              local_copy=bool(ctx.db._mirror.get("ok")))
         finally:
             if need:
                 ctx.busy(False)
@@ -877,17 +886,21 @@ class MainWindow(QMainWindow):
 
 def launch():
     t_start = time.time()
+    tp = {"launch": time.perf_counter()}
     ensure_app_dir()
     prefs = load_prefs()
     db_path = read_db_pointer() or prefs.get("db_path") or default_db_path()
     db = Database(db_path)
+    tp["db"] = time.perf_counter()
     # 2.2.0: on a share the data is copied to this computer, in the
     # background, from this moment (the sign-in window is up meanwhile)
     try:
         db.mirror_start()
     except Exception:
         traceback.print_exc()
+    tp["copy_start"] = time.perf_counter()
     wip_core.apply_rules(db)
+    tp["rules"] = time.perf_counter()
     set_windows_app_id()
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName(APP_TITLE)
@@ -914,10 +927,30 @@ def launch():
     win.activity_filter = ActivityFilter(win)
     app.installEventFilter(win.activity_filter)
     win.copy_timer.start(700)
+    tp["window"] = time.perf_counter()
+    try:
+        wip_core.tlog("startup: begin", None, version=VERSION,
+                      db=db_path, db_mb=wip_core.file_mb(db_path),
+                      network=db.on_network, journal=db.journal_mode,
+                      frozen=bool(getattr(sys, "frozen", False)))
+        wip_core.tlog("startup: up to sign-in window", tp["window"] - _T_PROC,
+                      imports_s=tp["launch"] - _T_PROC, db_open_s=tp["db"] - tp["launch"],
+                      copy_check_s=tp["copy_start"] - tp["db"],
+                      rules_s=tp["rules"] - tp["copy_start"],
+                      window_s=tp["window"] - tp["rules"])
+    except Exception:
+        pass
     if not win.sign_in():
         return 0
+    tp["signed"] = time.perf_counter()
     win.wait_copy()
+    tp["copied"] = time.perf_counter()
     win.show_page(win.page_index(prefs.get("qt_last_page", "rw")) if False else 0)
+    tp["page"] = time.perf_counter()
+    wip_core.tlog("startup: after sign-in", tp["page"] - tp["signed"],
+                  wait_copy_s=tp["copied"] - tp["signed"],
+                  first_page_s=tp["page"] - tp["copied"],
+                  copy=db._mirror.get("how") or db._mirror.get("error") or "-")
     t1 = QTimer(win); t1.timeout.connect(win.poll_shared); t1.start(8000)
     t2 = QTimer(win); t2.timeout.connect(win.check_idle); t2.start(5000)
     QTimer.singleShot(1500, win.poll_shared)

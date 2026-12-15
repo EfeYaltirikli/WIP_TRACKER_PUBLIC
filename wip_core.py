@@ -2251,6 +2251,90 @@ def mirror_default_dir():
 
 
 MIRROR_DIR = mirror_default_dir()
+
+
+# =====================================================================
+#  2.5.1: THE TIMING LOG
+#  Every slow step (opening, the local copy, each part of an upload,
+#  opening a page) writes one line with its seconds to
+#  "WIP TRACKER TIMING.txt" in the local copy folder.  It is what tells,
+#  on the company computers, where the time really goes.  It never
+#  stops the program: any error here is swallowed.
+# =====================================================================
+TIMING_NAME = "WIP TRACKER TIMING.txt"
+TIMING_MAX_BYTES = 2 * 1024 * 1024
+_TIMING_LOCK = threading.Lock()
+TIMING_ON = os.environ.get("WIP_TIMING", "1") != "0"
+
+
+def timing_log_path():
+   base = MIRROR_DIR or os.path.join(os.path.expanduser("~"), ".rw_analysis")
+   return os.path.join(base, TIMING_NAME)
+
+
+def _timing_host():
+   try:
+      import platform
+      return (os.environ.get("COMPUTERNAME") or platform.node() or "?")[:20]
+   except Exception:
+      return "?"
+
+
+def tlog(what, secs=None, **info):
+   """One line: when, computer, step, seconds, then key=value details."""
+   if not TIMING_ON:
+      return
+   try:
+      parts = [datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+               _timing_host(),
+               "%-34s" % what[:34],
+               ("%8.2f s" % secs) if secs is not None else "%10s" % ""]
+      for k, v in info.items():
+         if isinstance(v, float):
+            v = "%.2f" % v
+         parts.append("%s=%s" % (k, v))
+      line = "  ".join(parts) + "\n"
+      path = timing_log_path()
+      with _TIMING_LOCK:
+         os.makedirs(os.path.dirname(path), exist_ok=True)
+         if os.path.exists(path) and os.path.getsize(path) > TIMING_MAX_BYTES:
+            old = path + ".old"
+            if os.path.exists(old):
+               os.remove(old)
+            os.replace(path, old)
+         with open(path, "a", encoding="utf-8") as f:
+            f.write(line)
+   except Exception:
+      pass
+
+
+class tstep:
+   """with tstep("upload: read file", file=name) as s: ...  s.info[...]
+   can be filled in inside; the line is written at the end (also when
+   the step fails, with error=...)."""
+
+   def __init__(self, what, **info):
+      self.what, self.info = what, dict(info)
+
+   def __enter__(self):
+      self.t0 = time.perf_counter()
+      return self
+
+   def __exit__(self, et, ev, tb):
+      if et is not None:
+         self.info["error"] = ("%s: %s" % (et.__name__, ev))[:120].replace("\n", " ")
+      self.secs = time.perf_counter() - self.t0
+      tlog(self.what, self.secs, **self.info)
+      return False
+
+
+def file_mb(path):
+   try:
+      return round(os.path.getsize(path) / 1048576.0, 1)
+   except OSError:
+      return "?"
+
+
 _MIRROR_ROUTE = {}
 _MIRROR_FROM = re.compile(r"\b(?:from|join)\s+([a-z_][a-z0-9_.]*)")
 _MIRROR_WORD = re.compile(r"[a-z_][a-z0-9_]*")
@@ -2844,6 +2928,7 @@ class Database:
        for n in names:
            p = os.path.join(MIRROR_DIR, n)
            if _mirror_read_stamp(p) == here:
+               tlog("local copy: reused (no copy)", None, mb=file_mb(p))
                st.update(path=p, raw=here[0], ok=True, how="kept", error="",
                          gen=st["gen"] + 1, pct=100, msg="", fails=0, retry_at=0.0)
                return True
@@ -2874,9 +2959,13 @@ class Database:
                                      "%d MB needed)" % (free >> 20, (need * 1.2) / 1048576))
                except (AttributeError, ValueError):
                    pass
+               tc = time.perf_counter()
                how, stamp = mirror_make(shared, tmp, st, wal)
+               copy_s = time.perf_counter() - tc
                st["msg"] = "checking the copy"
+               tv = time.perf_counter()
                mirror_verify(tmp)
+               verify_s = time.perf_counter() - tv
                if st["wgen"] != wgen:
                    # this copy of the program changed the data meanwhile:
                    # not a failure, the next one is made straight away
@@ -2893,8 +2982,14 @@ class Database:
                          secs=time.time() - t0, pct=100, ok=True, msg="",
                          fails=0, retry_at=0.0)
                _mirror_cleanup(base, keep=(final, old))
+               mb = need / 1048576.0
+               tlog("local copy: made", time.time() - t0, how=how, mb=round(mb, 1),
+                    copy_s=copy_s, verify_s=verify_s,
+                    mb_per_s=(mb / copy_s if copy_s > 0 else "?"))
            except Exception as e:
                st["error"] = str(e)[:200]
+               tlog("local copy: FAILED", time.time() - t0,
+                    error=str(e)[:120].replace("\n", " "))
                if st["wgen"] == wgen:
                    # A real failure: NOT tried again at once.  The first
                    # build copied the whole file again every eight seconds
@@ -4279,7 +4374,9 @@ class Database:
            # the share read a database with a hole in it - and anything
            # that interrupted the import left the deleted rows simply
            # gone, with nothing to roll back to.
+           _t = [time.perf_counter()]
            self.txn_begin()
+           _t.append(time.perf_counter())
            if wipe_all:
                self.wipe_rows("rw")
            for chunk in [wipe_days[i:i + 400]
@@ -4289,6 +4386,7 @@ class Database:
                    "DELETE FROM rw WHERE rw_date IN (%s)" % ph, chunk)
                self.conn.execute(
                    "DELETE FROM ops WHERE op_date IN (%s)" % ph, chunk)
+           _t.append(time.perf_counter())
            for r in records:
                material = clean_str(r.get("material"))
                if not material:
@@ -4361,6 +4459,7 @@ class Database:
                     r["entered"].isoformat() if r.get("entered") else None))
                loaded += 1
 
+           _t.append(time.perf_counter())
            if ops_batch:
                self._bulk(
                    "INSERT INTO ops (row_hash,material,serial_no,serial_key,op_no,"
@@ -4389,7 +4488,9 @@ class Database:
            self.conn.execute(
                "INSERT OR REPLACE INTO meta (key,value) VALUES ('partdata_pending',?)",
                (json.dumps(stamp),))
+           _t.append(time.perf_counter())
            self.txn_commit()
+           _t.append(time.perf_counter())
        except BaseException:
            self.txn_rollback()
            raise
@@ -4397,6 +4498,14 @@ class Database:
            self.end_bulk()
        self.bump_version()
        self.note_upload()
+       _t.append(time.perf_counter())
+       tlog("upload: rw write to database", _t[-1] - _t[0],
+            rows=len(records), rw=len(rw_batch), ops=len(ops_batch),
+            mode=("replace" if wipe_all else "add %d days" % len(wipe_days)),
+            network=self.on_network, lock_wait_s=_t[1] - _t[0],
+            delete_s=_t[2] - _t[1], prepare_s=_t[3] - _t[2],
+            insert_s=_t[4] - _t[3], commit_s=_t[5] - _t[4],
+            version_s=_t[6] - _t[5], db_mb=file_mb(self.path))
        return {"loaded": loaded, "skipped": skipped, "duplicates": dup,
                "no_date": no_date, "ops": ops_loaded, "removed": removed}
 

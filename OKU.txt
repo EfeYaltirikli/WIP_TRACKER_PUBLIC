@@ -1,4 +1,4 @@
-WIP TRACKER 2.5.0 - YENI TASARIM (Qt / PySide6)
+WIP TRACKER 2.5.1 - YENI TASARIM (Qt / PySide6)
 =============================================
 
 Bu surum ekranlari bastan yeni tasarimla (Qt) kurar.  Veri, hesaplar ve
@@ -77,6 +77,30 @@ eski surumle yan yana calisabilir.
   qt_page_acc.py       Custom Analysis
   qt_page_settings.py  Data & Settings (ADMIN bolumu yalniz admin/co-admin)
 
+
+============================================================
+2.5.1  -  SURE OLCUMU / TIMING LOG (15.12.2026)
+--------------------------------------------------------------------------------
+  * Hesaplar ve ekranlar DEGISMEDI.  Bu surum yalniz NEREDE zaman
+    harcandigini olcer.
+  * Masaustundeki "WIP TRACKER LOCAL COPY" klasorune
+    "WIP TRACKER TIMING.txt" yazilir (bilgisayarin masaustu OneDrive
+    altindaysa C:\Users\<ad>\WIP TRACKER LOCAL COPY).  Her satir:
+    tarih, bilgisayar, adim, saniye, ayrintilar.
+      startup: ...           acilis (import, veritabani, pencere, ilk sayfa)
+      local copy: made       ortak dosyanin kopyalanmasi (MB, MB/sn)
+      local copy: reused     kopya zaten guncel, kopyalanmadi
+      upload: read excel     Excel dosyasinin okunmasi
+      upload: rw write ...   ortak veritabanina yazma (silme / ekleme /
+                             commit ayri ayri)
+      upload: waterfall ...  waterfall tablosunun yeniden kurulmasi
+      upload: TOTAL          bir dosyanin tum yuklemesi
+      page: ...              bir sayfanin acilmasi
+  * Dosya 2 MB'i gecerse ".old" olarak saklanir, yenisi baslar.
+  * KAPATMAK icin (gerekirse): ortam degiskeni WIP_TIMING=0.
+  * NE YAPILACAK: sirket bilgisayarinda (1) hic kopyasi olmayan bir
+    bilgisayarda programi acin, (2) her zamanki veri yuklemesini yapin,
+    (3) birkac sayfayi acin.  Sonra TIMING.txt dosyasini gonderin.
 
 ============================================================
 2.5.0  -  FORECAST > TOOL NEED (09.12.2026)

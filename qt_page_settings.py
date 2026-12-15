@@ -184,6 +184,16 @@ def ask_flag_conflicts(conflicts, filename):
 
 
 def load_file(path, dataset=None, replace=True, skip_duplicates=True, log=None, header_row=0):
+    """2.5.1: the whole upload of one file, timed (wip_core.tlog)."""
+    with wip_core.tstep("upload: TOTAL one file", file=os.path.basename(path)[:40],
+                        file_mb=wip_core.file_mb(path), dataset=dataset or "auto",
+                        replace=bool(replace)) as ts:
+        res = _load_file(path, dataset, replace, skip_duplicates, log, header_row)
+        ts.info["ok"] = res is not None
+    return res
+
+
+def _load_file(path, dataset=None, replace=True, skip_duplicates=True, log=None, header_row=0):
     """The import, as on the Tk page (page_upload.load_file)."""
     def say(m):
         if log:
@@ -243,7 +253,8 @@ def load_file(path, dataset=None, replace=True, skip_duplicates=True, log=None, 
         if not routes:
             say("TRAVELER EMPTY OR UNRECOGNISED  %s" % os.path.basename(path))
             return None
-        n = ctx.db.wf_import_traveler(routes, display, replace=replace)
+        with wip_core.tstep("upload: traveler write", parts=len(routes)):
+            n = ctx.db.wf_import_traveler(routes, display, replace=replace)
         secs = (datetime.datetime.now() - t0).total_seconds()
         line = ("%-16s %-28s %d part(s), %d rows in %.1fs (%s)"
                 % (DATASET_LABEL["traveler"], os.path.basename(path)[:28], len(routes), n, secs,
@@ -269,8 +280,13 @@ def load_file(path, dataset=None, replace=True, skip_duplicates=True, log=None, 
         return {"loaded": n, "dataset": "traveler", "file": os.path.basename(path)}
 
     try:
-        hrow = int(header_row) if header_row else sniff_header_row(path, sheet)
-        headers, rows, skipped_headers = read_table(path, sheet, hrow, progress=ctx.db.progress)
+        with wip_core.tstep("upload: read excel file",
+                            file_mb=wip_core.file_mb(path),
+                            kind=os.path.splitext(path)[1].lower()) as ts:
+            hrow = int(header_row) if header_row else sniff_header_row(path, sheet)
+            headers, rows, skipped_headers = read_table(path, sheet, hrow,
+                                                        progress=ctx.db.progress)
+            ts.info["rows"] = len(rows)
     except Exception as e:
         say("FAILED  %s  (%s)" % (os.path.basename(path), e))
         return None
@@ -285,9 +301,10 @@ def load_file(path, dataset=None, replace=True, skip_duplicates=True, log=None, 
     day_first = ctx.db.get_meta("date_first", "month") == "day"
     sap_info, sap_rows = None, None
     if dataset == "rw":
-        sap_rows, sap_info = sap_read(path, sheet, hrow, day_first=True, log=say,
-                                      progress=ctx.db.progress,
-                                      table=(headers, rows, skipped_headers))
+        with wip_core.tstep("upload: rw read columns", rows=len(rows)):
+            sap_rows, sap_info = sap_read(path, sheet, hrow, day_first=True, log=say,
+                                          progress=ctx.db.progress,
+                                          table=(headers, rows, skipped_headers))
         res = ctx.db.import_rw(sap_rows, replace=replace, day_first=True,
                                skip_duplicates=skip_duplicates)
         try:
@@ -327,9 +344,11 @@ def load_file(path, dataset=None, replace=True, skip_duplicates=True, log=None, 
         ctx.db.set_meta("mapping_" + dataset, stored)
         records = [{k: (r[i] if (i is not None and i < len(r)) else None)
                     for k, i in mapping.items() if k != "_v"} for r in rows]
-        res = (ctx.db.import_comp(records, replace=replace) if dataset == "comp"
-               else ctx.db.import_shipments(records, replace=replace, day_first=day_first)
-               if dataset == "shipment" else ctx.db.import_parts(records, replace=replace))
+        with wip_core.tstep("upload: %s write" % dataset, rows=len(records),
+                            network=ctx.db.on_network):
+            res = (ctx.db.import_comp(records, replace=replace) if dataset == "comp"
+                   else ctx.db.import_shipments(records, replace=replace, day_first=day_first)
+                   if dataset == "shipment" else ctx.db.import_parts(records, replace=replace))
     res["dataset"] = dataset
     res["file"] = os.path.basename(path)
     secs = (datetime.datetime.now() - t0).total_seconds()
@@ -365,10 +384,13 @@ def load_file(path, dataset=None, replace=True, skip_duplicates=True, log=None, 
                                                        fmt_hour(ctx.db.max_rw_hour())))
         try:
             _wf_records, wf_issues = wf_canonical_from_sap(sap_rows)
-            wf_n = ctx.db.wf_rebuild_part_data()
+            with wip_core.tstep("upload: waterfall rebuild", network=ctx.db.on_network) as ts:
+                wf_n = ctx.db.wf_rebuild_part_data()
+                ts.info["rows"] = wf_n
             say("WATERFALL PART DATA  %d canonical rows from %d read" % (wf_n, len(sap_rows)))
             try:
-                k = ctx.db.x_rule_check()
+                with wip_core.tstep("upload: x rule check"):
+                    k = ctx.db.x_rule_check()
                 ctx.db.set_meta("x_rule_check", k)
                 if k["serials"]:
                     say("X CHECK  %d serial(s) moved past a step without its X" % k["serials"])
