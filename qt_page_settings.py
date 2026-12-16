@@ -301,6 +301,10 @@ def _load_file(path, dataset=None, replace=True, skip_duplicates=True, log=None,
     day_first = ctx.db.get_meta("date_first", "month") == "day"
     sap_info, sap_rows = None, None
     if dataset == "rw":
+        # 2.6.2: the shared file is read into Windows' memory meanwhile,
+        # so the delete of the old rows does not wait on the network
+        if replace:
+            ctx.db.start_read_ahead()
         with wip_core.tstep("upload: rw read columns", rows=len(rows)):
             sap_rows, sap_info = sap_read(path, sheet, hrow, day_first=True, log=say,
                                           progress=ctx.db.progress,

@@ -1,4 +1,4 @@
-WIP TRACKER 2.6.1 - YENI TASARIM (Qt / PySide6)
+WIP TRACKER 2.6.2 - YENI TASARIM (Qt / PySide6)
 =============================================
 
 Bu surum ekranlari bastan yeni tasarimla (Qt) kurar.  Veri, hesaplar ve
@@ -76,6 +76,24 @@ eski surumle yan yana calisabilir.
   qt_forecast_tools.py Forecast > Tool need (2.5.0)
   qt_page_acc.py       Custom Analysis
   qt_page_settings.py  Data & Settings (ADMIN bolumu yalniz admin/co-admin)
+
+
+============================================================
+2.6.2  -  HIZ: RW YUKLEMEDE ESKI SATIRLARIN SILINMESI (16.12.2026)
+--------------------------------------------------------------------------------
+  * Ekranlar, hesaplar ve veritabanina yazilanlar DEGISMEDI.
+  * 2.6.1 olcumu: "rw read columns" 35 -> 7,9 sn oldu; ama eski
+    satirlarin silinmesi (delete_s) 0,5 -> 44,6 sn.  Sebep: silmek icin
+    SQLite eski tablolarin her sayfasini okur.  2.6.0 testinde bilgisayar
+    dosyanin tamamini 2 dk once kopyalamisti (Windows bellekte tutuyordu);
+    2.6.1'de yerel kopya kucuk paketten geldi, sayfalar agdan tek tek
+    (~70.000 kucuk okuma) okundu.
+  * Cozum: RW yuklemesi (degistir) baslarken ortak veritabani arka planda
+    buyuk parcalarla bir kez okunur (yerel kopyadaki 4 x 4 MB okuyucu,
+    ~5 sn) - kolonlar islenirken.  Silme bundan sonra baslar (en fazla
+    30 sn bekler).  Sadece okuma; basarisiz olursa hicbir sey degismez.
+  * TIMING.txt'de yeni satir: "upload: read-ahead" (sure, mb) ve
+    "rw write to database" satirinda read_ahead_wait_s.
 
 
 ============================================================

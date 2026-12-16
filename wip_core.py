@@ -4836,6 +4836,59 @@ class Database:
            if cb is not None:
                cb(min(i + chunk, len(rows)), len(rows))
 
+   # 2.6.2: READ-AHEAD before a big upload.  Replacing the RW data
+   # deletes the old rows first, and SQLite has to READ every page of the
+   # old tables to free them.  On the share that is ~70,000 small reads,
+   # one network round trip each: 45 s in the first 2.6.1 measurement,
+   # against 0.5 s when Windows still held the file from a full copy
+   # made minutes before.  Reading the file once in big pieces (the same
+   # 4 x 4 MB reader as the local copy, ~5 s) puts it back in Windows'
+   # memory, and it runs in the background while the columns of the
+   # Excel file are still being processed.  Only reads: nothing changes
+   # if it fails or is slow; the import waits for it at most WARM_READ_WAIT
+   # seconds before deleting.
+   WARM_READ_WAIT = 30.0
+
+   def start_read_ahead(self):
+       """Start reading the shared file into Windows' memory (a thread);
+       only on a network file.  Never raises."""
+       try:
+           if not self.on_network or getattr(self, "read_only", False):
+               return None
+           old = self.__dict__.get("_read_ahead")
+           if old is not None and old.is_alive():
+               return old
+           path = self.path
+
+           def job():
+               t0 = time.perf_counter()
+               got = 0
+               try:
+                   size = os.path.getsize(path)
+                   for buf in _parallel_chunks(path, size, raw=True):
+                       got += len(buf)
+                   tlog("upload: read-ahead", time.perf_counter() - t0,
+                        mb=round(got / 1048576.0, 1))
+               except Exception as e:
+                   tlog("upload: read-ahead FAILED", time.perf_counter() - t0,
+                        mb=round(got / 1048576.0, 1), error=str(e)[:80])
+
+           th = threading.Thread(target=job, name="read-ahead", daemon=True)
+           self.__dict__["_read_ahead"] = th
+           th.start()
+           return th
+       except Exception:
+           return None
+
+   def wait_read_ahead(self):
+       """Wait (at most WARM_READ_WAIT s) for a running read-ahead; seconds waited."""
+       th = self.__dict__.get("_read_ahead")
+       if th is None or not th.is_alive():
+           return 0.0
+       t0 = time.perf_counter()
+       th.join(self.WARM_READ_WAIT)
+       return time.perf_counter() - t0
+
    def begin_bulk(self):
        """Speeds up a big import - but NEVER on a shared network file.
 
@@ -4956,6 +5009,7 @@ class Database:
            # the share read a database with a hole in it - and anything
            # that interrupted the import left the deleted rows simply
            # gone, with nothing to roll back to.
+           _ra_wait = self.wait_read_ahead()          # 2.6.2, see above
            _t = [time.perf_counter()]
            self.txn_begin()
            _t.append(time.perf_counter())
@@ -5126,7 +5180,7 @@ class Database:
             delete_s=_t[2] - _t[1], prepare_s=_t[3] - _t[2],
             insert_s=_t[4] - _t[3] - wf_s, waterfall_s=wf_s, commit_s=_t[5] - _t[4],
             version_s=_t[6] - _t[5], db_mb=file_mb(self.path),
-            with_waterfall=bool(rebuild))
+            with_waterfall=bool(rebuild), read_ahead_wait_s=_ra_wait)
        out = {"loaded": loaded, "skipped": skipped, "duplicates": dup,
               "no_date": no_date, "ops": ops_loaded, "removed": removed}
        if rebuild:
