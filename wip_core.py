@@ -711,6 +711,34 @@ def split_step(value):
    return op, seq_key(seq)
 
 
+def value_memo(fn):
+   """2.6.1: `fn` with its answers remembered, for one import.  The same
+   text, date, time and number turn up again and again in half a million
+   rows (a part number, a work centre, a day, an hour), so each distinct
+   cell value is converted ONCE and the answer reused.  Only for plain
+   functions of the value whose answer cannot be changed afterwards (text,
+   numbers, dates): the result is exactly what calling `fn` every time
+   gives.  The key carries the type: 1, 1.0 and True are equal as dict
+   keys but not as cell values.  Made fresh for each import, so it holds
+   nothing once the import is over."""
+   seen = {}
+   none_val = fn(None)
+
+   def get(v):
+      if v is None:
+         return none_val
+      k = (v.__class__, v)
+      try:
+         return seen[k]
+      except KeyError:
+         pass
+      except TypeError:            # an unhashable cell: no memo
+         return fn(v)
+      res = seen[k] = fn(v)
+      return res
+   return get
+
+
 def clean_str(value):
    if value is None:
        return ""
@@ -1587,14 +1615,19 @@ def sap_read(path, sheet_name=None, header_row=1, day_first=True, log=None,
        col("rw_date"), col("time"), col("seq"), col("last_x"), col("unit"),
        col("labour_hour"), col("entered"))
    append = out.append
+   # 2.6.1: each distinct cell value converted once - see value_memo
+   clean_str = value_memo(globals()["clean_str"])
+   parse_float = value_memo(globals()["parse_float"])
+   sap_parse_time = value_memo(globals()["sap_parse_time"])
+   _pd = globals()["parse_date"]
+   parse_date_df = value_memo(lambda v: _pd(v, day_first=day_first))
    for n_row, r in enumerate(rows):
        ln = len(r)
        material = clean_str(r[i_mat] if 0 <= i_mat < ln else None)
        if not material:
            no_material += 1
            continue
-       d = parse_date(r[i_date] if 0 <= i_date < ln else None,
-                      day_first=day_first)
+       d = parse_date_df(r[i_date] if 0 <= i_date < ln else None)
        if d is None:
            bad_date += 1
        t = sap_parse_time(r[i_time] if 0 <= i_time < ln else None) or datetime.time.min
@@ -1620,7 +1653,7 @@ def sap_read(path, sheet_name=None, header_row=1, day_first=True, log=None,
            "seq": clean_str(r[i_seq] if 0 <= i_seq < ln else None),
            "last_x": clean_str(r[i_last] if 0 <= i_last < ln else None),
            "unit": clean_str(r[i_unit] if 0 <= i_unit < ln else None),
-           "entered": (parse_date(r[i_ent], day_first=day_first)
+           "entered": (parse_date_df(r[i_ent])
                        if 0 <= i_ent < ln else None),
            "labour_hour": (parse_float(r[i_lab]) if 0 <= i_lab < ln
                            else None),
@@ -2167,15 +2200,16 @@ DUPLICATE_RULE_TEXT = ("duplicate rule: a row is skipped only when every one of 
                       "these matches, in order - " + ", ".join(FINGERPRINT_FIELDS))
 
 
-def row_fingerprint(rec):
+def row_fingerprint(rec, norm=norm_text, num=parse_float):
+   # norm / num: the import passes its remembered copies (value_memo)
    parts = []
    for k in FINGERPRINT_FIELDS:
        if k == "rw_hour":
-           parts.append("%.4f" % parse_float(rec.get("rw_hour")))
+           parts.append("%.4f" % num(rec.get("rw_hour")))
        elif k == "rw_date":
            parts.append(str(rec.get("_date") or ""))
        else:
-           parts.append(norm_text(rec.get(k)))
+           parts.append(norm(rec.get(k)))
    return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()
 
 
@@ -3698,13 +3732,20 @@ class Database:
                      "serial_flags", "wf_traveler", "wf_part_data")
    _WRITE_HEADS = ("INSERT", "UPDATE", "DELETE", "REPLACE")
 
-   def _on_statement(self, sql):
-       """Called by SQLite for every statement - see __init__."""
+   # 2.6.1: what a statement's text means for the caches (below) depends
+   # on the text alone, and an import sends the same INSERT half a million
+   # times (once per row): the text is read once and the answer kept.
+   _STMT_PLANS = {}
+
+   @classmethod
+   def _statement_plan(cls, sql):
+       """None for a read; else (touches the local copy, clears the read
+       caches, drops the stored summaries) for this statement text."""
        text = (sql or "").lstrip()
        head = text[:9].upper()
-       for ok in self._READ_ONLY_SQL:
+       for ok in cls._READ_ONLY_SQL:
            if head.startswith(ok):
-               return
+               return None
        # Which table is being written?  Anything this cannot read with
        # confidence clears the cache - being wrong about freshness is far
        # worse than one extra query.
@@ -3721,26 +3762,43 @@ class Database:
        # 2.2.0: a change to a mirrored table (or anything this cannot name:
        # a schema change, a script) makes this copy's local copy out of date
        tl = table.lower()
-       if not table or tl in MIRROR_TABLES or (tl not in MIRROR_NEVER
-                                                and "." not in tl):
-           st = self.__dict__.get("_mirror")
-           if st is not None and st["enabled"]:
-               st["wgen"] += 1
-               st["ok"] = False
-       if table and table.lower() not in self._CACHED_TABLES:
-           if up.startswith(self._WRITE_HEADS):
-               return
-       self._read_cache = {}
-       self._meta_cache = None
-       self.__dict__["_live_meta"] = {}
+       mirror = bool(not table or tl in MIRROR_TABLES
+                     or (tl not in MIRROR_NEVER and "." not in tl))
+       clear = not (table and tl not in cls._CACHED_TABLES
+                    and up.startswith(cls._WRITE_HEADS))
        # A write to a DATA table from this copy: the stored summaries
        # (_agg) may be stale until the data version moves, so this copy
        # stops trusting them and works each one out again (v66).
        # A TECO/MRB/SCRAP record is not data any summary is made from, so
        # saving one no longer throws them all away (v67) - it did, and
        # every page read the big tables again for the rest of the session.
-       if (table and table.lower() not in ("meta", "serial_flags")
-               and up.startswith(self._WRITE_HEADS)):
+       agg = bool(table and tl not in ("meta", "serial_flags")
+                  and up.startswith(cls._WRITE_HEADS))
+       return (mirror, clear, agg)
+
+   def _on_statement(self, sql):
+       """Called by SQLite for every statement - see __init__."""
+       plans = Database._STMT_PLANS
+       try:
+           plan = plans[sql]
+       except (KeyError, TypeError):
+           plan = Database._statement_plan(sql)
+           if isinstance(sql, str) and len(plans) < 4000:
+               plans[sql] = plan
+       if plan is None:
+           return
+       mirror, clear, agg = plan
+       if mirror:
+           st = self.__dict__.get("_mirror")
+           if st is not None and st["enabled"]:
+               st["wgen"] += 1
+               st["ok"] = False
+       if not clear:
+           return
+       self._read_cache = {}
+       self._meta_cache = None
+       self.__dict__["_live_meta"] = {}
+       if agg:
            self.__dict__["_agg_mem"] = {}
            self.__dict__["_agg_dirty"] = True
 
@@ -4911,20 +4969,27 @@ class Database:
                self.conn.execute(
                    "DELETE FROM ops WHERE op_date IN (%s)" % ph, chunk)
            _t.append(time.perf_counter())
+           # 2.6.1: each distinct value converted once (see value_memo)
+           _cs = value_memo(clean_str)
+           _nt = value_memo(norm_text)
+           _pf = value_memo(parse_float)
+           _last = value_memo(is_last_mark)
+           _setup = value_memo(is_setup_mark)
+           _pdf = value_memo(lambda v: parse_date(v, day_first=day_first))
+           _iyw = value_memo(lambda v: iso_year_week(v, off))
            for r in records:
-               material = clean_str(r.get("material"))
+               material = _cs(r.get("material"))
                if not material:
                    skipped += 1
                    continue
                raw_date = r.get("rw_date")
-               d = raw_date if isinstance(raw_date, datetime.date) else parse_date(
-                   raw_date, day_first=day_first)
+               d = raw_date if isinstance(raw_date, datetime.date) else _pdf(raw_date)
                date_s = d.isoformat() if d else ""
                r = dict(r)
                r["_date"] = date_s
-               hours = parse_float(r.get("rw_hour"))
-               serial = clean_str(r.get("serial_no"))
-               h = row_fingerprint(r)
+               hours = _pf(r.get("rw_hour"))
+               serial = _cs(r.get("serial_no"))
+               h = row_fingerprint(r, _nt, _pf)
 
                # ---- production step: no rework time ----
                if hours <= 0:
@@ -4932,17 +4997,17 @@ class Database:
                    if skip_duplicates and seen_ops[h] <= existing_ops.get(h, 0):
                        continue
                    ops_batch.append(
-                       (h, material, serial, norm_text(serial),
-                        clean_str(r.get("reject_op")), op_key(r.get("reject_op")),
-                        clean_str(r.get("reject_op_desc")), norm_text(r.get("wc_code")),
-                        clean_str(r.get("wc_desc")), clean_str(r.get("emp_no")),
-                        clean_str(r.get("emp_name")), date_s or None, stamp,
+                       (h, material, serial, _nt(serial),
+                        _cs(r.get("reject_op")), op_key(r.get("reject_op")),
+                        _cs(r.get("reject_op_desc")), _nt(r.get("wc_code")),
+                        _cs(r.get("wc_desc")), _cs(r.get("emp_no")),
+                        _cs(r.get("emp_name")), date_s or None, stamp,
                         float(r.get("std_hour") or 0.0),
                         float(r.get("machine_hour") or 0.0),
                         r["dt"].isoformat() if r.get("dt") else None,
                         seq_key(r.get("seq")),
-                        1 if is_last_mark(r.get("last_x")) else 0,
-                        1 if is_setup_mark(r.get("unit")) else 0,
+                        1 if _last(r.get("last_x")) else 0,
+                        1 if _setup(r.get("unit")) else 0,
                         r.get("labour_hour"),
                         r["entered"].isoformat() if r.get("entered") else None))
                    ops_loaded += 1
@@ -4951,9 +5016,9 @@ class Database:
                # ---- single entry longer than the limit: data error ----
                if hours > limit:
                    bad_batch.append(
-                       (material, serial, clean_str(r.get("reject_op")),
-                        clean_str(r.get("cause_op")), hours, date_s,
-                        norm_text(r.get("wc_code")), clean_str(r.get("emp_name")),
+                       (material, serial, _cs(r.get("reject_op")),
+                        _cs(r.get("cause_op")), hours, date_s,
+                        _nt(r.get("wc_code")), _cs(r.get("emp_name")),
                         "rework hour %.2f is above the %.0f hour limit" % (hours, limit),
                         "", stamp))
                    removed += 1
@@ -4965,21 +5030,21 @@ class Database:
                if skip_duplicates and seen[h] <= existing.get(h, 0):
                    dup += 1
                    continue
-               iy, iw = iso_year_week(d, off)
+               iy, iw = _iyw(d)
                rw_batch.append(
-                   (h, material, norm_text(material), clean_str(r.get("order_no")),
-                    serial, clean_str(r.get("reject_op")),
-                    clean_str(r.get("reject_op_desc")), clean_str(r.get("cause_op")),
-                    clean_str(r.get("cause_code")), clean_str(r.get("cause_desc")),
+                   (h, material, _nt(material), _cs(r.get("order_no")),
+                    serial, _cs(r.get("reject_op")),
+                    _cs(r.get("reject_op_desc")), _cs(r.get("cause_op")),
+                    _cs(r.get("cause_code")), _cs(r.get("cause_desc")),
                     hours, date_s or None, iy, iw,
-                    norm_text(r.get("wc_code")), clean_str(r.get("wc_desc")),
-                    clean_str(r.get("emp_no")), clean_str(r.get("emp_name")),
-                    clean_str(r.get("entered_by")), stamp,
+                    _nt(r.get("wc_code")), _cs(r.get("wc_desc")),
+                    _cs(r.get("emp_no")), _cs(r.get("emp_name")),
+                    _cs(r.get("entered_by")), stamp,
                     float(r.get("std_hour") or 0.0),
                     float(r.get("machine_hour") or 0.0),
                     r["dt"].isoformat() if r.get("dt") else None,
                     seq_key(r.get("seq")),
-                    1 if is_last_mark(r.get("last_x")) else 0,
+                    1 if _last(r.get("last_x")) else 0,
                     r["entered"].isoformat() if r.get("entered") else None))
                loaded += 1
 

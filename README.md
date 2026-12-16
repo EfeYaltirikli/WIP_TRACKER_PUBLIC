@@ -1,4 +1,4 @@
-WIP TRACKER 2.6.0
+WIP TRACKER 2.6.1
 
 Kaynak dosyalar dogrudan .py olarak buradadir (Code > Download ZIP).
 Kurulum ve derleme adimlari OKU.txt dosyasinda. Calistirilan dosya: qt_app.py

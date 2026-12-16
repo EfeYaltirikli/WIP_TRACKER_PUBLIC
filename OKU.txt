@@ -1,4 +1,4 @@
-WIP TRACKER 2.6.0 - YENI TASARIM (Qt / PySide6)
+WIP TRACKER 2.6.1 - YENI TASARIM (Qt / PySide6)
 =============================================
 
 Bu surum ekranlari bastan yeni tasarimla (Qt) kurar.  Veri, hesaplar ve
@@ -76,6 +76,24 @@ eski surumle yan yana calisabilir.
   qt_forecast_tools.py Forecast > Tool need (2.5.0)
   qt_page_acc.py       Custom Analysis
   qt_page_settings.py  Data & Settings (ADMIN bolumu yalniz admin/co-admin)
+
+
+============================================================
+2.6.1  -  HIZ: RW YUKLEME (16.12.2026)
+--------------------------------------------------------------------------------
+  * Ekranlar, hesaplar ve veritabanina yazilanlar DEGISMEDI (539.000
+    satirlik yuklemede rw / ops / discarded / wf_part_data tablolari ve
+    ayarlar 2.6.0 ile satir satir ayni olculdu).
+  * Ilk olcum (2.6.0, is bilgisayari): 280 MB RW dosyasi 95 sn; en buyuk
+    parca "rw read columns" 35 sn, "prepare" 8 sn idi.
+  * RW dosyasinda ayni parca no, tezgah, gun, saat, sayi tekrar tekrar
+    gecer.  Artik her farkli deger YALNIZ BIR KEZ cevrilir, sonra
+    hatirlanir (value_memo).  Mac'te 539.000 satirda: "rw read columns"
+    6,0 -> 1,7 sn (3,5 kat), "prepare" 3,2 -> 2,6 sn.
+  * Veritabani her yazilan satirda (539.000 kez) hangi tabloya yazildigini
+    metinden yeniden cozuyordu; artik her komut metni bir kez cozulur,
+    sonuc ayni (4 kat hizli).
+  * Sureler yine "WIP TRACKER TIMING.txt" dosyasina yazilir.
 
 
 ============================================================
