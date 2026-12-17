@@ -1,4 +1,4 @@
-WIP TRACKER 2.7.1 - YENI TASARIM (Qt / PySide6)
+WIP TRACKER 2.7.2 - YENI TASARIM (Qt / PySide6)
 =============================================
 
 Bu surum ekranlari bastan yeni tasarimla (Qt) kurar.  Veri, hesaplar ve
@@ -78,6 +78,14 @@ eski surumle yan yana calisabilir.
   qt_forecast_tools.py Forecast > Tool need (2.5.0)
   qt_page_acc.py       Custom Analysis
   qt_page_settings.py  Data & Settings (ADMIN bolumu yalniz admin/co-admin)
+
+
+================================================================================
+2.7.2  -  TRAVELER: YALNIZ TARIH (17.12.2026)
+--------------------------------------------------------------------------------
+  * Show traveler tablosunda COMPLETED sutunu yalniz tarihi yazar, saat yok.
+    Tarih X kuralina goredir: X'in tarihi; X'siz gecilmis operasyonda son
+    uretim girisinin tarihi; bitmemis operasyonda bos.  Hesap degismedi.
 
 
 ============================================================

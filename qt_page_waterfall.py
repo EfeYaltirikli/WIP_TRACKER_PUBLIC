@@ -602,7 +602,7 @@ class TravelerDialog(QDialog):
     """2.7.1: one serial down its traveler - an operation per line with its
     lead time, who completed it and on which machine."""
 
-    COLS = [("OP NO", 70), ("DESCRIPTION", 220), ("STATUS", 100), ("LEAD TIME", 90), ("COMPLETED", 130),
+    COLS = [("OP NO", 70), ("DESCRIPTION", 220), ("STATUS", 100), ("LEAD TIME", 90), ("COMPLETED", 100),
             ("EMPLOYEE NO", 100), ("COMPLETED BY", 160), ("MACHINE NO", 100), ("MACHINE", 180),
             ("OP HOURS", 80), ("RW HOURS", 80)]
     INK = {"done": "wf_green", "on machine": "wf_running", "waiting": "wf_wait"}
@@ -635,12 +635,12 @@ class TravelerDialog(QDialog):
         rows, bold, fg = [], [], {}
         for i, s in enumerate(d["steps"]):
             when = s["when"]
-            fin = when is not None and s["state"] in ("done", "not on traveler")
+            fin = when is not None and (
+                s["state"] == "done" or (s["state"] == "not on traveler" and s["closed"]))
             rows.append([
                 s["op"], s["desc"], s["state"],
                 "start" if s["start"] else format_wf_hours(s["lead"], unit),
-                (when.strftime("%d.%m.%Y %H:%M") if (when.hour or when.minute)
-                 else when.strftime("%d.%m.%Y")) if fin else "",
+                when.strftime("%d.%m.%Y") if fin else "",      # the day only, by the X rule
                 s["emp_no"], s["emp_name"], s["wc"], s["machine"],
                 fmt_hour(s["hours"]) if s["hours"] else "",
                 fmt_hour(s["rework"]) if s["rework"] else ""])
