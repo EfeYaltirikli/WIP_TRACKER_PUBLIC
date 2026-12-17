@@ -48,7 +48,7 @@ from wip_core import (ALL, export_leadtime_to_excel, format_wf_hours, lead_time_
 from qt_widgets import (ctx, ModuleCard, Card, Splitter, DataTable, FilterBar, Toggle, Seg, FlowLayout,
                         label, button, hbox, autofit_columns, KpiInline, ModuleGrid, page_layout,
                         page_head, export_button, ZoomControl, serial_menu, NoWheelCombo,
-                        analyses_export_dialog, analyses_import_dialog, MetricBox, table_spec,
+                        analyses_export_dialog, analyses_import_dialog, MetricBox, table_spec, ViewMemory,
                         export_tables, export_view_dialog, plain_text)
 from PySide6.QtWidgets import QFrame as _QFrame
 from qt_theme import FONT
@@ -1252,6 +1252,30 @@ class Page(QWidget):
         self.grid2b.relayout()
         self.grid3.relayout()
         self.paint_kpis()
+        # 2.7.6: the page opens as this account left it
+        self._want_set = None
+        self.memory = ViewMemory("leadtime", {
+            "unit": self.unit, "date_mode": self.mode, "noclean": self.t_noclean,
+            "dedupe": self.t_dedupe, "steps": self.t_steps, "groups": self.t_groups,
+            "profile": self.t_prof, "serials": self.t_ser, "std": self.t_std,
+            "parts": self.t_detail, "profile_by": self.prof_by, "serials_by": self.ser_by},
+            {"set": (lambda: self.set_name() or self._want_set, self.put_set)},
+            self.view_restored)
+
+    def put_set(self, name):
+        self._want_set = name
+        if self.built and name:
+            self.fill_sets(name)
+
+    def view_restored(self):
+        for t_, c, _g in self.flags:
+            if not t_.isChecked() and c.detached:
+                c.dock()
+            c.setVisible(t_.isChecked())
+        for g in (self.grid, self.grid2, self.grid2b, self.grid3):
+            g.relayout()
+        self.bar.paint_options()
+        self.schedule()
 
     # ---------------------------------------------------------------
     def paint_kpis(self):
@@ -1399,6 +1423,8 @@ class Page(QWidget):
         self.b_del.setEnabled(bool(names))
 
     def _pref_set(self):
+        if self._want_set:
+            return self._want_set
         try:
             return ctx.prefs.get("lt_group_set")
         except Exception:
@@ -1410,6 +1436,8 @@ class Page(QWidget):
             save_prefs(ctx.prefs)
         except Exception:
             pass
+        self._want_set = self.set_name()
+        self.memory.touch()
         self.schedule()
 
     def edit_set(self, name):

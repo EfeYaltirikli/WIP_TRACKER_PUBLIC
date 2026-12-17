@@ -27,7 +27,7 @@ from qt_widgets import (ctx, ModuleCard, DataTable, FilterBar, Toggle, Seg, labe
                         page_layout, page_head, export_button, FlowLayout, note_ink,
                         table_spec, export_tables, export_view_dialog, plain_text,
                         Inspector, AreaChart, weekly_series, with_inspector, fmt_num,
-                        rework_history, history_mark)
+                        rework_history, history_mark, ViewMemory)
 from PySide6.QtWidgets import QFrame, QHBoxLayout
 
 BASE_COLUMNS = [
@@ -297,6 +297,31 @@ class Page(QWidget):
         for t, c in ((self.t_raw, self.raw), (self.t_serial, self.ser), (self.t_all, self.allp)):
             c.setVisible(t.isChecked())
         self.grid.relayout()
+        # 2.7.6: the page's own options, modules and heading filters
+        self.memory = ViewMemory("analysis", {
+            "raw": self.t_raw, "serial": self.t_serial, "all": self.t_all,
+            "range": self.insp_range, "fit": self.t_fit}, {
+            "group": (lambda: self.group_by, self.put_group),
+            "headings": (lambda: {k: sorted(v) for k, v in self.col_filters.items()},
+                         self.put_headings)}, self.view_restored)
+
+    def put_group(self, g):
+        if g in GROUP_FIELDS or g == GROUP_DEFAULT:
+            self.group_by = g
+            self.group_lbl.setText("grouped by %s" % g)
+            if g in dict((k, 1) for _t, k in GROUP_BAR):
+                self.group_seg.set(g)
+
+    def put_headings(self, d):
+        self.col_filters = {k: set(v) for k, v in (d or {}).items() if k in GROUP_FIELDS and v}
+
+    def view_restored(self):
+        self.raw_table.fit_width = self.t_fit.isChecked()
+        self.paint_col_filters()
+        for t, c in ((self.t_raw, self.raw), (self.t_serial, self.ser), (self.t_all, self.allp)):
+            c.setVisible(t.isChecked() or c.detached)
+        self.grid.relayout()
+        self.schedule()
 
     # ---------------------------------------------------------------
     def machine_scope(self):
@@ -323,7 +348,7 @@ class Page(QWidget):
         cur = self.serial_cb.currentText()
         self.serial_cb.blockSignals(True)
         self.serial_cb.clear()
-        self.serial_cb.addItems(ctx.db.serials()[:5000])
+        self.serial_cb.addItems(ctx.db.serials())
         self.serial_cb.setEditText(cur)
         self.serial_cb.blockSignals(False)
         self.cascade()
@@ -382,13 +407,14 @@ class Page(QWidget):
             self.bar.set_choices(self.bar.eng, ctx.db.engineers())
             self.bar.refresh_years(ctx.db.rw_years())
             self.cascade_quiet()
-            # v73: every start opens on this week and the account's own
-            # engineer - the last session's filters are not brought back
-            self.bar.quick_week(0)
+            # 2.7.6: the page opens as the account left it; this week and
+            # the account's own engineer only the first time (it was every
+            # start, v73)
+            self.bar.start_week()
             self.timer.stop()
             for t, c in ((self.t_raw, self.raw), (self.t_serial, self.ser), (self.t_all, self.allp)):
                 c.setVisible(t.isChecked())
-            self.serial_cb.addItems(ctx.db.serials()[:5000])
+            self.serial_cb.addItems(ctx.db.serials())
             self.serial_cb.setEditText("")
         self.refresh(force=True)
 
@@ -478,6 +504,7 @@ class Page(QWidget):
         if self.group_by == col:
             return
         self.group_by = col
+        self.memory.touch()
         self.group_lbl.setText("grouped by %s" % col)
         if hasattr(self, "group_seg") and self.group_seg.get() != col and col in dict((k, 1) for _t, k in GROUP_BAR):
             self.group_seg.blockSignals(True)
@@ -559,6 +586,8 @@ class Page(QWidget):
         self.refresh(force=True)
 
     def paint_col_filters(self):
+        if getattr(self, "memory", None) is not None:
+            self.memory.touch()
         if not self.col_filters:
             self.colf_lbl.hide()
             return

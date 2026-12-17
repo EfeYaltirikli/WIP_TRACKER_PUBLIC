@@ -1,4 +1,4 @@
-WIP TRACKER 2.7.5 - YENI TASARIM (Qt / PySide6)
+WIP TRACKER 2.7.6 - YENI TASARIM (Qt / PySide6)
 =============================================
 
 Bu surum ekranlari bastan yeni tasarimla (Qt) kurar.  Veri, hesaplar ve
@@ -78,6 +78,24 @@ eski surumle yan yana calisabilir.
   qt_forecast_tools.py Forecast > Tool need (2.5.0)
   qt_page_acc.py       Custom Analysis
   qt_page_settings.py  Data & Settings (ADMIN bolumu yalniz admin/co-admin)
+
+
+================================================================================
+2.7.6  -  HEPSI GORUNUR, FILTRELER KISIYE GORE KALICI (17.12.2026)
+--------------------------------------------------------------------------------
+  * Cause Op: "en buyuk 24 / 12 operasyon" siniri YOK.  Ilk modul her
+    operasyonu listeler (uzun liste kendi icinde kayar, "Other" satiri
+    kalkti), Per part tablosu her reject op'u gosterir; Excel de oyle.
+  * Ayni sekilde: B1000 sag panel listeleri, seri onerileri, Data health
+    ve veri dogruluk listeleri, silinen satirlar listesi artik tam.
+  * HER FILTRE VE SECENEK, HER HESAP ICIN SON BIRAKILDIGI GIBI ACILIR:
+    Engineer / Group / Part, zaman (hafta), flag, seri, makine; ayrica
+    sayfanin kendi secenekleri (modul acik/kapali, gun/saat, No X, birlesik
+    op, gruplama, sutun basligi filtreleri, Forecast ve Custom secimleri...).
+    Hesaba bagli kaydedilir; kisiler birbirininkini gormez.
+  * Bir hesap sayfayi ILK kez aciyorsa: kendi muhendisi + bu hafta.
+    Sonrasinda program kendiliginden "bu hafta"ya DONMEZ.
+  * "Reset all" eskisi gibi: kendi muhendisi, filtre yok.
 
 
 ================================================================================
@@ -635,8 +653,7 @@ Ayrinti: HESAPLAMA_MANTIGI.txt BOLUM 0.0 ve sunum
     flag'leri, seri listesi, bekleme gunu, makineler, WIP anahtari)
     bir sonraki acilista ayni gelir.  Hesaba bagli kaydedilir, hangi
     bilgisayardan girilirse girilsin.
-  - Engineer / Group / Part kalici DEGIL: her acilista ilk kuraldaki
-    gibi (kisinin kendi muhendisi, yoksa ALL) baslar.
+  - (2.7.6'dan beri Engineer / Group / Part da kalicidir.)
   - "Reset all" filtreleri temeller ve o hal kaydedilir.
   - WATERFALL: "By WIP part" yaninda "From op" filtresi.  Listeden bir
     operasyon secilir; yalniz o operasyonda veya daha ilerisinde olan

@@ -28,7 +28,7 @@ from qt_widgets import (ctx, ModuleCard, FilterBar, Toggle, Seg, FlowLayout,
                         label, button, hbox, KpiInline, ModuleGrid, page_layout,
                         page_head, export_button, view_room, mix, export_tables,
                         export_view_dialog, Inspector, with_inspector,
-                        DataTable, autofit_columns, table_spec)
+                        DataTable, autofit_columns, table_spec, ViewMemory)
 from qt_theme import FLAG_COLORS, FONT
 import qt_theme
 
@@ -841,6 +841,19 @@ class Page(QWidget):
         self.grid.add(self.mcard, wide=True)
         self.mcard.show()
         self.grid.relayout()
+        # 2.7.6: the page opens as this account left it
+        self.memory = ViewMemory("waterfall", {
+            "unit": self.unit, "lead": self.t_lead, "desc": self.t_desc, "rework": self.t_rework,
+            "predict": self.t_predict, "noclean": self.t_noclean, "dedupe": self.t_dedupe,
+            "furthest": self.t_furthest, "furthest_n": self.furthest_n},
+            restored=self.view_restored)
+
+    def view_restored(self):
+        ctx.wf_an.set_exclude_clean(self.t_noclean.isChecked())
+        ctx.wf_an.set_dedupe_ops(self.t_dedupe.isChecked())
+        ctx.wf_an.set_add_rework(self.t_rework.isChecked())
+        self.bar.paint_options()
+        self.schedule()
 
     # ---------------------------------------------------------------
     def paint_legend(self):
@@ -925,9 +938,10 @@ class Page(QWidget):
             self.built = True
             ctx.wf_an.set_exclude_clean(self.t_noclean.isChecked())
             ctx.wf_an.set_dedupe_ops(self.t_dedupe.isChecked())
+            ctx.wf_an.set_add_rework(self.t_rework.isChecked())
             self.bar.refresh_years(ctx.db.wf_years())
             self.bar._quiet += 1
-            self.bar.quick_week(0)
+            self.bar.start_week()
             self.bar._quiet -= 1
             self.cascade()
         self.timer.stop()

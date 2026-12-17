@@ -20,7 +20,7 @@ from wip_core import (ALL, UNKNOWN, all_parts_totals, export_cause_to_excel,
                       fmt_hour, run_analysis_cached, save_prefs, unit_key)
 from qt_widgets import (ctx, Splitter, ModuleCard, DataTable, FilterBar, Toggle, label, ZoomControl,
                         MetricBox, heat_color, BarList, ModuleGrid, page_layout, page_head,
-                        export_button, export_tables, export_view_dialog, OpList, AreaChart,
+                        export_button, ViewMemory, export_tables, export_view_dialog, OpList, AreaChart,
                         Seg, weekly_series, fmt_num, mix, rework_history, history_mark)
 from qt_page_analysis import part_tag
 
@@ -121,7 +121,7 @@ class Page(QWidget):
         lw.setMaximumWidth(400)
         ll = QVBoxLayout(lw)
         ll.setContentsMargins(0, 0, 0, 0)
-        ll.addWidget(self.overall_t)
+        ll.addWidget(self.overall_t.in_scroll())
         ll.addStretch(1)
         ob.addWidget(lw, 2)
         self.op_view = self.build_op_view()
@@ -170,6 +170,18 @@ class Page(QWidget):
         self.grid.relayout()
         self.flags = ((self.t_overall, self.overall), (self.t_detail, self.detail),
                       (self.t_wc, self.wc))
+        # 2.7.6: the page opens as this account left it
+        self.memory = ViewMemory("cause", {
+            "overall": self.t_overall, "detail": self.t_detail, "wc": self.t_wc,
+            "by": self.op_by, "range": self.ov_range}, restored=self.view_restored)
+
+    def view_restored(self):
+        self.sel_op = None
+        for t, c in self.flags:
+            c.setVisible(t.isChecked() or c.detached)
+        self.show_rows()
+        self.grid.relayout()
+        self.schedule()
 
     # ---------------------------------------------------------------
     def aggregates(self, records):
@@ -231,7 +243,7 @@ class Page(QWidget):
             self.bar.set_choices(self.bar.eng, ctx.db.engineers())
             self.bar.refresh_years(ctx.db.rw_years())
             self.bar.cascade("cause")
-            self.bar.quick_week(0)
+            self.bar.start_week()
             self.timer.stop()
         self.refresh(force=True)
 
@@ -309,7 +321,7 @@ class Page(QWidget):
                 frac = (e["hour"] / gh) if gh else 0.0
                 items.append((desc, e["hour"] / wmax if wmax else 0.0, "%s parts · %s h · %.0f%%"
                               % (len(e["units"]), fmt_hour(e["hour"]), frac * 100),
-                              ", ".join(sorted(e["codes"]))[:300],
+                              ", ".join(sorted(e["codes"])),
                               heat_color(e["hour"] / wmax if wmax else 0.0)))
             self.wc_t.set_items(items)
         # detail rows (the Excel sheet keeps every cause behind each tile)
@@ -335,7 +347,7 @@ class Page(QWidget):
                                    align=["w"] + ["center"] * (len(cols) - 1), vertical_head=False)
             self.detail_t.cell_tip = tips
             self.detail.set_sub("RW hours · reject ops across, hover a tile for its causes"
-                                + ("  (24 biggest ops)" if n_ops > 24 else ""))
+                                + "  (%d ops)" % n_ops)
         self.zoom.apply_zoom()
         self.last["overall"] = orows
         self.last["filters"] = f
@@ -429,8 +441,8 @@ class Page(QWidget):
         self.refresh(force=True)
 
     def fill_op_list(self, top, gh, gp, records):
-        """top: [(ck, {hour, units})] biggest first - the 12 biggest listed,
-        the rest as one 'Other' line (as before)."""
+        """top: [(ck, {hour, units})] biggest first - every one of them
+        (2.7.6: it was the 12 biggest and an 'Other' line)."""
         by_ck, past = {}, {}
         for r in records:
             by_ck.setdefault(self.op_of(r), []).append(r)
@@ -442,7 +454,7 @@ class Page(QWidget):
         self._op_recs, self._op_tot, self._gh, self._gp = by_ck, dict(top), gh, gp
         top_h = top[0][1]["hour"] if top else 1.0
         items = []
-        for ck, e in top[:12]:
+        for ck, e in top:
             frac = (e["hour"] / gh) if gh else 0.0
             trend = [v for _l, v in weekly_series(past.get(ck, []), 12, end=self._end_wk)]
             items.append((ck, "op %s" % ck[0], str(ck[1] or ""), "%s h" % fmt_hour(e["hour"]),
@@ -450,12 +462,6 @@ class Page(QWidget):
                           "%s h · %.0f%% of rework · %s parts (%.1f%% of parts)"
                           % (fmt_hour(e["hour"]), frac * 100, len(e["units"]),
                              (len(e["units"]) / gp * 100.0) if gp else 0.0)))
-        rest = top[12:]
-        if rest:
-            rh = sum(e["hour"] for _ck, e in rest)
-            items.append((None, "Other %d ops" % len(rest), "%.0f%% of rework" % ((rh / gh * 100) if gh else 0),
-                          "%s h" % fmt_hour(rh), ctx.TH["muted"], None,
-                          "every %s op is in the Excel report" % self.op_by.get()))
         self.overall_t.set_items(items, self.sel_op)
         self.sel_op = self.overall_t.sel
         self.paint_op()
@@ -507,18 +513,17 @@ class Page(QWidget):
         ws = sorted(where.items(), key=lambda kv: -kv[1])
         wmax = ws[0][1] if ws else 1.0
         self.ov_where.set_items([(k, h / wmax if wmax else 0.0, "%s h" % fmt_hour(h), "", col)
-                                 for k, h in ws[:8]])
+                                 for k, h in ws])
 
     def matrix(self, by_part):
-        """The PER PART tiles: part x reject op, RW hours in each tile (the
-        24 biggest ops), heat colours, a TOTAL row - for the screen and for
+        """The PER PART tiles: part x reject op, RW hours in each tile (every
+        op; 2.7.6 - it was the 24 biggest), heat colours, a TOTAL row - for the screen and for
         Excel alike."""
         ops = {}
         for part_no, rejs in by_part.items():
             for rk, rej in rejs.items():
                 ops[rk[0]] = ops.get(rk[0], 0.0) + rej["hour"]
-        op_list = sorted(ops, key=lambda o: -ops[o])[:24]
-        op_list.sort(key=lambda o: (len(str(o)), str(o)))
+        op_list = sorted(ops, key=lambda o: (len(str(o)), str(o)))
         cols = [("PART", 120)] + [(str(o), 52) for o in op_list]
         drows, dbg, dfg, tips, plain = [], {}, {}, {}, set()
         hmax = max([rej["hour"] for rejs in by_part.values() for rej in rejs.values()] or [1.0])
@@ -536,7 +541,9 @@ class Page(QWidget):
                         "cause %s %s: %s h (%.0f%%)" % (ck[0], ck[1], fmt_hour(c["hour"]),
                                                       (c["hour"] / rej["hour"] * 100.0)
                                                       if rej["hour"] else 0.0)
-                        for ck, c in causes[:8])
+                        for ck, c in causes[:30]) + (
+                        "\n+ %d more (all in the Excel report)" % (len(causes) - 30)
+                        if len(causes) > 30 else "")
                 else:
                     line.append("")
                     plain.add((ri, ci))
@@ -570,8 +577,7 @@ class Page(QWidget):
             return None
         hmax = max([float(r[4]) for r in rows] or [1.0]) or 1.0
         cbg = {(i, 4): heat_color(float(r[4]) / hmax) for i, r in enumerate(rows)}
-        return self._spec("CAUSE OP - OVERALL %s OP SHARE (every %s op; the screen lists "
-                          "the 12 biggest and the rest as Other)" % (by.upper(), by), self._note(),
+        return self._spec("CAUSE OP - OVERALL %s OP SHARE" % by.upper(), self._note(),
                           REJECT_COLS if by == "reject" else OVERALL_COLS, rows,
                           ["a" if i % 2 == 0 else "b" for i in range(len(rows))], cell_bg=cbg)
 

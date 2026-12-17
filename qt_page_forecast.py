@@ -25,7 +25,7 @@ from wip_core import (ALL, WEEKDAY_NAMES, _hhmm, _mmhh, allowed_part_keys, capac
 from qt_widgets import (ctx, LazyRefresh, Splitter, Card, ModuleCard, DataTable, FilterBar, Toggle, Seg,
                         FlowLayout, MultiSelect, label, button, hbox, ZoomControl, IconButton,
                         ModuleGrid, page_layout, page_head, export_button, heat_color,
-                        table_spec, export_tables, export_view_dialog)
+                        table_spec, export_tables, export_view_dialog, ViewMemory)
 from qt_forecast_tools import ToolNeedView
 
 
@@ -475,6 +475,17 @@ class Page(QWidget):
         leg.setStyleSheet("font-size: 8.5pt;")
         outer.addWidget(leg)
         self.paint_legend()
+        # 2.7.6: the page opens as this account left it (TYPED IN capacity is
+        # not kept: the numbers typed are not either)
+        self.memory = ViewMemory("forecast", {
+            "days": self.days, "how": self.mode, "rows": self.rows_sel, "pct": self.t_pct,
+            "others": self.t_others, "cell": self.show_sel, "look": self.look},
+            {"groups": (lambda: sorted(self.state["groups"]),
+                        lambda v: self.state.update(groups=set(v or ())))}, self.view_restored)
+
+    def view_restored(self):
+        self.paint_group_btn()
+        self.schedule()
 
     def paint_legend(self):
         for sw, f in self.legend_sw:
@@ -715,6 +726,7 @@ class Page(QWidget):
 
         def apply(sel):
             self.state["groups"] = set(sel)
+            self.memory.touch()
             self.paint_group_btn()
             self.draw()
         MultiSelect(self, "MACHINE GROUPS",

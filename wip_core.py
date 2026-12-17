@@ -5364,7 +5364,7 @@ class Database:
            out[r["part_key"]] = r["op"]
        return out
 
-   def discarded_rows(self, limit=500):
+   def discarded_rows(self, limit=-1):          # -1: every one (2.7.6)
        return [dict(r) for r in self.conn.execute(
            "SELECT * FROM discarded ORDER BY id DESC LIMIT ?", (limit,))]
 
@@ -8189,7 +8189,7 @@ def run_analysis(db, f):
    }
 
 
-def data_accuracy(db, limit=400):
+def data_accuracy(db, limit=10 ** 9):
    """THE BOOKINGS THEMSELVES, CHECKED (2.4.0) - what the completion rule
    had to work around.  Same shape as data_health(); read over every part
    with a route, so it is run on request.
@@ -8386,7 +8386,7 @@ def data_health(db):
            "app cannot tell PROCESSING from WAITING and falls back to "
            "'a booking means it happened'."
            % (len(missing_std), total_steps),
-           [["%s" % p, "%s" % op, d or ""] for p, op, d in missing_std[:400]])
+           [["%s" % p, "%s" % op, d or ""] for p, op, d in missing_std])
 
    if not missing_grp and not unknown_group:
        add("ok", "MACHINE GROUPS",
@@ -8403,7 +8403,7 @@ def data_health(db):
        add("warn", "MACHINE GROUPS",
            "; ".join(detail) + ".  Waiting areas defined by machine group "
            "cannot collect parts for these steps.",
-           [["%s" % p, "%s" % op, d or ""] for p, op, d in missing_grp[:400]]
+           [["%s" % p, "%s" % op, d or ""] for p, op, d in missing_grp]
            + [[g, "NOT IN COMP", "%d step(s)" % n]
               for g, n in sorted(unknown_group.items())])
 
@@ -8433,7 +8433,7 @@ def data_health(db):
            "%d work centre(s) appear in the data but have no COMP row, so "
            "they have no name and belong to no machine group."
            % len(unknown_wc),
-           [[w, "", ""] for w in sorted(unknown_wc)[:400]])
+           [[w, "", ""] for w in sorted(unknown_wc)])
    else:
        add("ok", "WORK CENTRES", "Every work centre in the data is in COMP.")
 

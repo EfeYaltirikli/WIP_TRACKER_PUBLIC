@@ -620,6 +620,9 @@ class Page(QWidget):
         super().__init__()
         self.setObjectName("Page")
         self.built = False
+        self._rows_due = []              # waiting parts still to be listed
+        self._rows_timer = QTimer(self)
+        self._rows_timer.timeout.connect(self.add_rows)
         self.state = {"items": [], "sel": set(), "mode": "live", "shown": False,
                       "canvas": list(LA.BASE_CANVAS), "drag": None, "layout_id": None,
                       "dirty": False, "live": {}}
@@ -879,6 +882,8 @@ class Page(QWidget):
             self.live_lay.addWidget(self._lp_mach)
             self._mach_key, self._mach_rows = None, {}
         top_lay = self._lp_top_lay
+        self._rows_timer.stop()
+        self._rows_due = []
         while top_lay.count():
             it = top_lay.takeAt(0)
             w_ = it.widget()
@@ -930,10 +935,13 @@ class Page(QWidget):
                                               else "In this area"))
             if not rest:
                 top_lay.addWidget(label("none", muted=True))
+            # every one (2.7.6): the first screens at once, the rest right
+            # behind them, so a click on a full area is not held up
             for q in rest[:60]:
                 top_lay.addWidget(LiveRow(q))
-            if len(rest) > 60:
-                top_lay.addWidget(label("+ %d more" % (len(rest) - 60), muted=True))
+            self._rows_due = rest[60:]
+            if self._rows_due:
+                self._rows_timer.start(0)
         else:
             self.livep.title_lbl.setText("Machines")
             top_lay.addWidget(label("Click a machine on the plan, or one below.", muted=True,
@@ -960,6 +968,13 @@ class Page(QWidget):
         else:
             for i, row in self._mach_rows.items():
                 row.set_picked(i in sel)
+
+    def add_rows(self, n=40):
+        now, self._rows_due = self._rows_due[:n], self._rows_due[n:]
+        for q in now:
+            self._lp_top_lay.addWidget(LiveRow(q))
+        if not self._rows_due:
+            self._rows_timer.stop()
 
     def _sec(self, text):
         l_ = label(text, obj="CardTitle")

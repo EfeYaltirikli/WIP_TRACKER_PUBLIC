@@ -54,7 +54,7 @@ from wip_core import (Database, WFAnalyzer, APP_TITLE, APP_CREDIT, ensure_app_di
                       load_prefs, save_prefs, read_db_pointer, default_db_path)
 import qt_theme
 import qt_widgets
-from qt_widgets import ctx, NavRail, label, LoadingOverlay, FilterBar
+from qt_widgets import ctx, NavRail, label, LoadingOverlay, FilterBar, ViewMemory
 import qt_auth
 
 # (rail key, short name, module, page title)
@@ -73,7 +73,7 @@ SETTINGS = ("settings", "Settings", "qt_page_settings", "Data & Settings")
 # The version under the name in the header (from v75 on: 2.0.1).
 #   x.y.Z  small fixes          x.Y.0  a middle-sized update
 #   X.0.0  a full renewal (interface or logic)
-VERSION = "2.7.5"
+VERSION = "2.7.6"
 # 2.6.0: how many pages the window is opening right now (nested opens
 # count), and whether a page is waiting for the background preparation -
 # then it must not pause (see show_page / wait_warm / start_warm)
@@ -419,11 +419,22 @@ class MainWindow(QMainWindow):
         for p in self.pages:
             if p is not None and hasattr(p, "user_changed"):
                 p.user_changed()
+        # 2.7.6: the Waterfall options Forecast works with too, before either
+        # page is opened - as this account left them
+        try:
+            v = (ctx.db.user_pref(user["username"]).get("views") or {}).get("waterfall") or {}
+        except Exception:
+            v = {}
+        ctx.wf_an.set_exclude_clean(v.get("noclean", True))
+        ctx.wf_an.set_dedupe_ops(v.get("dedupe", True))
+        ctx.wf_an.set_add_rework(v.get("rework", False))
+        ViewMemory.reload_all()          # 2.7.6: the pages' own options, first
         FilterBar.reload_all()           # 2.1.1: this account's own filters
         return True
 
     def sign_out(self):
         FilterBar.flush_all()
+        ViewMemory.flush_all()
         ctx.user = None
         self.paint_header()
         if not self.sign_in():
@@ -527,8 +538,11 @@ class MainWindow(QMainWindow):
             return
         self.warm_wait = False
         try:
-            eng = ctx.home_engineer() or wip_core.ALL
-            scope = wip_core.allowed_part_keys(db, eng, wip_core.ALL, [], db.merge_on("b1000"))
+            # 2.7.6: what the B1000 page will ask for - as this account left it
+            left = (db.user_pref(ctx.username()).get("filters") or {}).get("b1000") or {}
+            eng = left.get("eng") or ctx.home_engineer() or wip_core.ALL
+            scope = wip_core.allowed_part_keys(db, eng, left.get("grp") or wip_core.ALL,
+                                               left.get("parts") or [], db.merge_on("b1000"))
         except Exception:
             return
         reader = db.reader_copy()
@@ -921,6 +935,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, ev):
         FilterBar.flush_all()
+        ViewMemory.flush_all()
         try:
             if ctx.session_id:
                 ctx.db.session_end(ctx.session_id)

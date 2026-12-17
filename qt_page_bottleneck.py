@@ -21,7 +21,7 @@ from wip_core import (ALL, bottleneck_flow, bottleneck_matrix, bottleneck_wait_r
 from qt_widgets import (ctx, Splitter, ModuleCard, DataTable, FilterBar, Toggle, Seg, label,
                         ZoomControl, OUTLIER_COLOR, heat_color, heat_scale, FlowLayout, hbox,
                         HeatLegend, ModuleGrid, page_layout, page_head, export_button,
-                        table_spec, export_tables, export_view_dialog)
+                        table_spec, export_tables, export_view_dialog, ViewMemory)
 
 EMPTY_FLOW = {"completed": {}, "completed_no_x": {}, "queue": {}, "left": {}, "skipped": {},
               "arrived": {}, "passed": {}, "waiting_end": {}}
@@ -136,6 +136,18 @@ class Page(QWidget):
         for t in (self.wait_t, self.day_t):
             t.pick_col = 0
             t.on_pick = self.pick_op
+        # 2.7.6: the page opens as this account left it
+        self.memory = ViewMemory("bottleneck", {
+            "wait": self.t_wait, "day": self.t_day, "unit": self.wait_unit,
+            "show_wait": self.t_show_wait, "show_done": self.t_show_done, "nox": self.t_nox,
+            "noclean": self.t_noclean, "dedupe": self.t_dedupe}, restored=self.view_restored)
+
+    def view_restored(self):
+        for t, c in self.flags:
+            c.setVisible(t.isChecked() or c.detached)
+        self.grid.relayout()
+        self.bar.paint_options()
+        self.schedule()
 
     # ---------------------------------------------------------------
     def _toggle_show(self, changed):
@@ -186,7 +198,7 @@ class Page(QWidget):
             self.built = True
             self.bar.refresh_years(ctx.db.rw_years() or ctx.db.wf_years())
             self.bar._quiet += 1
-            self.bar.quick_week(0)
+            self.bar.start_week()
             self.bar._quiet -= 1
             self.cascade()
         self.timer.stop()

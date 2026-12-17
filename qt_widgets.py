@@ -1774,6 +1774,9 @@ class FilterBar(QWidget):
         self.year.clear()
         self.year.addItems([""] + [str(y) for y in years])
         i = self.year.findText(cur)
+        if i < 0:                    # the year looked at stays (2.7.6)
+            self.year.addItem(cur)
+            i = self.year.findText(cur)
         if i <= 0:
             i = self.year.findText(str(years[-1])) if years else 0
         self.year.setCurrentIndex(max(0, i))
@@ -1860,8 +1863,13 @@ class FilterBar(QWidget):
             # account's own engineer (when it has parts), else ALL
             self._eng_seeded = True
             home = ctx.home_engineer()
-            if home and cur in ("", ALL):
+            saved = (self.__dict__.get("_want") or {}).get("eng")
+            if saved is not None:
+                cur = saved                  # 2.7.6: what this account left
+            elif home and cur in ("", ALL):
                 cur = home
+        elif combo is self.grp and (self.__dict__.get("_want") or {}).get("grp"):
+            cur = self._want.pop("grp")
         self._quiet += 1
         combo.blockSignals(True)
         combo.clear()
@@ -1882,6 +1890,8 @@ class FilterBar(QWidget):
     def _eng_grp(self):
         if self._quiet:
             return
+        self._want = {}
+        self._schedule_save()
         self.eng_grp_changed.emit()
 
     # ---- chips ----
@@ -1974,14 +1984,19 @@ class FilterBar(QWidget):
             self._mach()
 
     # ---- 2.1.1: each account's filters come back next time ----
-    # Saved per page in the account's user_pref.  Engineer / group / part
-    # are NOT kept: they always start on the base rule (own engineer).
+    # Saved per page in the account's user_pref.  2.7.6: ENGINEER, GROUP and
+    # PART too, and the week is no longer put back to this one at every
+    # start - each page opens exactly as this account left it.  An account
+    # that never used a page starts on its own engineer and this week.
     _live = []
 
     def remember(self, page):
         """Called by the page once its own defaults are set: from now on
         the bar is stored under `page` and the saved state is put back."""
         self.page_key = page
+        self._defaults = self.get_state()
+        self._has_saved = False
+        self._starts_this_week = False
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(800)
@@ -2001,6 +2016,15 @@ class FilterBar(QWidget):
              "wait_on": self.wait_on.isChecked(), "wait_n": self.wait_n.value(),
              "mach_on": self.mach_on.isChecked(), "mach": list(self.mach_list),
              "mach_limit": self.mach_limit.value()}
+        # the lists are filled when the page first opens: until then what
+        # was asked for stands (2.7.6)
+        want = self.__dict__.get("_want") or {}
+        filled = self.__dict__.get("_eng_seeded")
+        s["eng"] = self.eng.currentText() if filled else want.get("eng")
+        s["grp"] = self.grp.currentText() if filled else want.get("grp")
+        if self.parts is not None:
+            s["parts"] = (sorted(self.parts.selected) if self.part_multi
+                          else self.parts.single)
         if self.wip is not None:
             s["wip"] = self.wip.isChecked()
         if self.with_from_op:
@@ -2008,9 +2032,31 @@ class FilterBar(QWidget):
             s["fromop"] = self._fromop_want
         return s
 
+    def start_week(self):
+        """The page's first opening: this week, unless the account left the
+        page on something else."""
+        self._starts_this_week = True
+        if not self._has_saved:
+            self.quick_week(0)
+
     def set_state(self, s):
         self._quiet += 1
         try:
+            if s.get("eng") is not None:
+                # picked when the lists are filled (set_choices); a page that
+                # is open already has them
+                self._want = {"eng": s["eng"], "grp": s.get("grp")}
+                if self.parts is not None and s.get("parts") is not None:
+                    if self.part_multi:
+                        self.parts.selected = set(s["parts"])
+                    else:
+                        self.parts.single = s["parts"]
+                if self.__dict__.get("_eng_seeded"):
+                    i = self.eng.findText(s["eng"])
+                    self.eng.setCurrentIndex(i if i >= 0 else 0)
+                    i = self.grp.findText(s.get("grp") or ALL)
+                    if i >= 0:
+                        self.grp.setCurrentIndex(i)
             if self.with_time and s.get("mode") in self.mode.buttons:
                 self.mode.set(s["mode"])
                 if s.get("year"):
@@ -2061,14 +2107,30 @@ class FilterBar(QWidget):
             s = (ctx.db.user_pref(user).get("filters") or {}).get(self.page_key) if user else None
         except Exception:
             s = None
-        if not isinstance(s, dict):
-            return
+        self._has_saved = isinstance(s, dict)
+        if not self._has_saved:
+            if not emit:
+                return
+            # another account signed in on an open program, its first time on
+            # this page: the page's own start, not the last person's filters
+            s = dict(self._defaults, eng=ctx.home_engineer() or ALL, grp=ALL,
+                     parts=[] if self.part_multi else "")
         try:
             self.set_state(s)
+            if not self._has_saved and self._starts_this_week:
+                self._quiet += 1
+                try:
+                    self.quick_week(0)
+                finally:
+                    self._quiet -= 1
         except Exception:
             return
         if emit:
-            self._emit()
+            if self.__dict__.get("_eng_seeded"):     # the page is open: its lists follow
+                self.eng_grp_changed.emit()
+                self._want = {}
+            self.paint_chips()
+            self.changed.emit()
 
     def _schedule_save(self):
         if getattr(self, "page_key", None) and ctx.username():
@@ -2084,6 +2146,7 @@ class FilterBar(QWidget):
             all_f = dict(ctx.db.user_pref(user).get("filters") or {})
             all_f[self.page_key] = self.get_state()
             ctx.db.set_user_pref(user, "filters", all_f)
+            self._has_saved = True
         except Exception:
             pass
 
@@ -2257,6 +2320,123 @@ class FilterBar(QWidget):
             self.paint_chips()
         self._schedule_save()
         self.changed.emit()
+
+
+# =====================================================================
+#  2.7.6: EVERY PAGE OPENS AS THE ACCOUNT LEFT IT
+# =====================================================================
+class ViewMemory:
+    """The page's own controls (its options, its modules, the filters that
+    are not on the filter bar), kept per account beside the bar's.
+
+    widgets: {name: Toggle / Seg / QSpinBox / QLineEdit}; more: {name: (get,
+    set)} for what is not one widget.  They are put back SILENTLY; restored()
+    is then called for the page to take them over.  touch() after a change
+    that no widget announces."""
+    _live = []
+
+    def __init__(self, key, widgets, more=None, restored=None):
+        self.key, self.w, self.more = key, widgets, more or {}
+        self.restored = restored
+        self.user = None
+        self.timer = QTimer()
+        self.timer.setSingleShot(True)
+        self.timer.setInterval(800)
+        self.timer.timeout.connect(self.save)
+        self.saved = False               # this account has left the page once
+        self.defaults = self.state()
+        for w in widgets.values():
+            sig = getattr(w, "toggled", None) or getattr(w, "changed", None) or \
+                getattr(w, "valueChanged", None) or getattr(w, "textChanged", None)
+            sig.connect(lambda *_a: self.touch())
+        ViewMemory._live.append(self)
+        self.load(first=True)
+
+    @staticmethod
+    def _get(w):
+        if hasattr(w, "toggled"):
+            return w.isChecked()
+        if hasattr(w, "valueChanged"):
+            return w.value()
+        return w.text() if hasattr(w, "textChanged") else w.get()
+
+    @staticmethod
+    def _set(w, v):
+        w.blockSignals(True)
+        try:
+            if hasattr(w, "toggled"):
+                w.setChecked(bool(v))
+            elif hasattr(w, "valueChanged"):
+                w.setValue(int(v))
+            elif hasattr(w, "textChanged"):
+                w.setText(str(v))
+            elif v in w.buttons:
+                w.set(v)
+        finally:
+            w.blockSignals(False)
+
+    def state(self):
+        s = {k: self._get(w) for k, w in self.w.items()}
+        s.update({k: g() for k, (g, _s) in self.more.items()})
+        return s
+
+    def load(self, first=False):
+        self.user = ctx.username()
+        try:
+            s = (ctx.db.user_pref(self.user).get("views") or {}).get(self.key) if self.user else None
+        except Exception:
+            s = None
+        self.saved = isinstance(s, dict)
+        if not self.saved:
+            if first:
+                return
+            s = {}
+        s = dict(self.defaults, **s)
+        for k, w in self.w.items():
+            try:
+                self._set(w, s[k])
+            except (TypeError, ValueError):
+                pass
+        for k, (_g, put) in self.more.items():
+            try:
+                put(s[k])
+            except (TypeError, ValueError, KeyError):
+                pass
+        if self.restored:
+            self.restored()
+
+    def touch(self):
+        if ctx.username():
+            self.user = ctx.username()
+            self.timer.start()
+
+    def save(self):
+        self.timer.stop()
+        if not self.user or ctx.db is None:
+            return
+        try:
+            all_v = dict(ctx.db.user_pref(self.user).get("views") or {})
+            all_v[self.key] = self.state()
+            ctx.db.set_user_pref(self.user, "views", all_v)
+        except Exception:
+            pass
+
+    @classmethod
+    def flush_all(cls):
+        for m in list(cls._live):
+            try:
+                if m.timer.isActive():
+                    m.save()
+            except RuntimeError:
+                cls._live.remove(m)
+
+    @classmethod
+    def reload_all(cls):
+        for m in list(cls._live):
+            try:
+                m.load()
+            except RuntimeError:
+                cls._live.remove(m)
 
 
 # =====================================================================
@@ -4424,6 +4604,7 @@ class OpList(QWidget):
     def __init__(self):
         super().__init__()
         self.items, self.sel = [], None
+        self.scroll = None
         self.setMouseTracking(True)
         self.setCursor(Qt.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -4442,6 +4623,23 @@ class OpList(QWidget):
         self.sel = sel if (sel is not None and sel in keys) else (keys[0] if keys else None)
         self.setFixedHeight(max(1, len(self.items)) * self.row_h() + 4)
         self.update()
+        if self.scroll is not None:
+            self.scroll.setFixedHeight(min(self.height(), self.MAX_ROWS * self.row_h() + 4))
+
+    # 2.7.6: EVERY operation is listed; a long list scrolls in itself
+    MAX_ROWS = 14
+
+    def in_scroll(self):
+        sc = self.scroll = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setFrameShape(QFrame.NoFrame)
+        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        sc.setWidget(self)
+        sc.setStyleSheet("QScrollArea { background: transparent; }")
+        sc.viewport().setAutoFillBackground(False)      # the card shows through
+        self.setAutoFillBackground(False)
+        sc.setFixedHeight(self.height())
+        return sc
 
     def clear(self):
         self.set_items([])

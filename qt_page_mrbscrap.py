@@ -28,7 +28,7 @@ from wip_core import (ALL, USER_NOTE_COLORS, allowed_part_keys, parts_for_serial
 import qt_theme
 from qt_widgets import (ModuleCard, ctx, Card, DataTable, FilterBar, Seg, Toggle, label, button,
                         hbox, autofit_columns, page_head, IconButton, DateField, export_button,
-                        table_spec, export_tables, export_view_dialog)
+                        ViewMemory, table_spec, export_tables, export_view_dialog)
 
 KINDS = ("teco", "mrb", "scrap", "repair", "note")
 ALL_KINDS = ("teco", "mrb", "mrbent", "scrap", "repair", "note", "fixed")
@@ -208,6 +208,9 @@ class Page(QWidget):
         self.part_timer.timeout.connect(lambda: self.sync_part_field())
         self.paint_history()
         self.sync_outcome_ui()
+        # 2.7.6: the search text too, as this account left it
+        self.memory = ViewMemory("mrbscrap", {"find": self.find},
+                                 restored=self.refresh_list_only)
 
     # =================================================================
     #  FORM
@@ -230,7 +233,7 @@ class Page(QWidget):
         def popup():
             if not self._serials_loaded:
                 cur = self.serial_cb.currentText()
-                self.serial_cb.addItems(ctx.db.all_serial_numbers()[:5000])
+                self.serial_cb.addItems(ctx.db.all_serial_numbers())
                 self.serial_cb.setEditText(cur)
                 self._serials_loaded = True
             orig_popup()

@@ -25,7 +25,7 @@ from wip_core import (WEEKDAY_NAMES, ACC_COLORS, ACC_FLAG_KINDS, acc_board, acc_
 from qt_widgets import (ctx, LazyRefresh, Splitter, Card, ModuleCard, Toggle, FlowLayout, label, button, hbox,
                         page_layout, page_head, mix, analyses_export_dialog,
                         analyses_import_dialog, Chip, export_button, export_view_dialog,
-                        relayout_up)
+                        relayout_up, ViewMemory)
 from qt_theme import FONT
 
 RW_RED = "#E0443A"
@@ -681,6 +681,30 @@ class Page(QWidget):
         bv.addWidget(self.sum_lbl)
         if ctx.prefs.get("acc_side_hidden"):
             self.set_side(False, save=False)
+        # 2.7.6: the page opens as this account left it
+        self._want_name = None
+        self.memory = ViewMemory("acc", {"year": self.year, "week": self.week, "all": self.t_all},
+                                 {"name": (lambda: self.name_cb.currentText() or self._want_name,
+                                           self.put_name)}, self.view_restored)
+
+    def put_name(self, name):
+        self._want_name = name
+        if self.built and name:
+            i = self.name_cb.findText(name)
+            if i >= 0:
+                self.name_cb.blockSignals(True)
+                self.name_cb.setCurrentIndex(i)
+                self.name_cb.blockSignals(False)
+
+    def view_restored(self):
+        if not self.memory_saved():
+            self.this_week()             # an account's first time here
+        self.paint_options()
+        self.schedule()
+
+    def memory_saved(self):
+        m = getattr(self, "memory", None)
+        return m is None or m.saved      # None: being restored right now
 
     def set_side(self, on, save=True):
         """Side panel shown, or hidden to the thin strip (the board grows)."""
@@ -772,7 +796,7 @@ class Page(QWidget):
     # ---- analyses ----
     def refresh_sources(self):
         names = sorted(acc_load(ctx.db), key=lambda s: s.upper())
-        cur = self.name_cb.currentText() or ctx.prefs.get("acc_last", "")
+        cur = self.name_cb.currentText() or self._want_name or ctx.prefs.get("acc_last", "")
         self.name_cb.blockSignals(True)
         self.name_cb.clear()
         self.name_cb.addItems(names)
@@ -786,6 +810,7 @@ class Page(QWidget):
             save_prefs(ctx.prefs)
         except Exception:
             pass
+        self.memory.touch()
         self.open_boxes.clear()
         self.schedule()
 
@@ -817,7 +842,8 @@ class Page(QWidget):
         if not self.built:
             self.built = True
             self.refresh_sources()
-            self.this_week()
+            if not self.memory.saved:
+                self.this_week()
         self.timer.stop()
         self.refresh()
         if not self._side_sized:
