@@ -73,7 +73,7 @@ SETTINGS = ("settings", "Settings", "qt_page_settings", "Data & Settings")
 # The version under the name in the header (from v75 on: 2.0.1).
 #   x.y.Z  small fixes          x.Y.0  a middle-sized update
 #   X.0.0  a full renewal (interface or logic)
-VERSION = "2.6.2"
+VERSION = "2.7.0"
 # 2.6.0: how many pages the window is opening right now (nested opens
 # count), and whether a page is waiting for the background preparation -
 # then it must not pause (see show_page / wait_warm / start_warm)
@@ -194,6 +194,9 @@ class MainWindow(QMainWindow):
         ctx.window = self
         ctx.hooks["show_page"] = self.show_page
         ctx.hooks["page_index"] = self.page_index
+        # 2.7 (C1): RW page's "Open in Waterfall" (builds the page if need be)
+        ctx.hooks["waterfall_show_serial"] = lambda sn, pno: self.build_page(
+            self.page_index("wf")).show_serial(sn, pno)
         # Until the MRB page is first opened (pages are built on first
         # visit) this builds it, which then takes the hook over itself.
         ctx.hooks["mrbscrap_load_serial"] = (
@@ -201,6 +204,12 @@ class MainWindow(QMainWindow):
             .load_serial_from_elsewhere(serial_no))
         ctx.hooks["reload_all_pages"] = self.reload_all_pages
         ctx.hooks["refresh_status"] = self.refresh_last_updated
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        # 2.7: a narrow window gets the icon-only sidebar
+        if getattr(self, "rail", None) is not None:
+            self.rail.set_compact(self.width() < 1240)
 
     # ---- top bar ----
     def _top_bar(self):

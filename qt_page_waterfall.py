@@ -17,7 +17,8 @@ import traceback
 from PySide6.QtCore import Qt, QTimer, QRect, QRectF, QPoint, QPointF
 from PySide6.QtGui import QColor, QPainter, QPen, QFont, QFontMetrics, QBrush, QLinearGradient
 from PySide6.QtWidgets import (QWidget, QMessageBox, QFileDialog,
-                               QAbstractScrollArea, QSlider, QSpinBox, QFrame, QToolTip)
+                               QAbstractScrollArea, QSlider, QSpinBox, QFrame, QToolTip,
+                               QVBoxLayout)
 
 from wip_core import (ALL, UNKNOWN, WF_STATUS_COLOR_KEY, WORDS,
                       export_waterfall_to_excel, fmt_hour, format_wf_hours,
@@ -25,8 +26,10 @@ from wip_core import (ALL, UNKNOWN, WF_STATUS_COLOR_KEY, WORDS,
                       wf_predicted_view, wf_current_op)
 from qt_widgets import (ctx, ModuleCard, FilterBar, Toggle, Seg, FlowLayout,
                         label, button, hbox, KpiInline, ModuleGrid, page_layout,
-                        page_head, export_button, view_room, mix)
+                        page_head, export_button, view_room, mix, export_tables,
+                        export_view_dialog, Inspector, with_inspector)
 from qt_theme import FLAG_COLORS, FONT
+import qt_theme
 
 WF_FLAG_COLORS = {k: v for k, v in FLAG_COLORS.items() if k != "fixed"}
 LEGEND = [("wf_green", "done"), ("wf_running", "on machine"), ("wf_wait", "waiting"),
@@ -83,6 +86,7 @@ class WaterfallMatrix(QAbstractScrollArea):
         self.flag_map, self.note_colors = {}, {}
         self.on_rework_click = None
         self.on_ctrl_wheel = None
+        self.on_pick = None            # 2.7 (C1): the page's detail panel
         self._vals = []
         self._widths = []
         self._fit_cache = {}
@@ -372,34 +376,13 @@ class WaterfallMatrix(QAbstractScrollArea):
         picked = bool(ctx.selected_serial) and sk == ctx.selected_serial
         opmap = row["opmap"]
         last_done = row["last_done_pos"]
-        all_done = row["all_done"]
-        awaiting = row.get("status") == "Awaiting Shipment"
         pred_from = row.get("predicted_from_pos")
-        running = row.get("running_pos")
-        last_rec = opmap.get(route_step(self.route[last_done])) if last_done >= 0 else None
-        stuck = bool(last_rec and last_rec["rework"] > 0)
-        here = row.get("here_pos")
-        if here is None:
-            here = last_done
-        here_unstarted = (here is not None and here not in (row.get("done_positions") or ())
-                          and running is None)
+        st = self.row_state(row)
         for ci in range(c_first, c_last):
             col = self.route[ci]
             x0 = ci * cw
             cell = QRect(x0, y0, cw, rh)
-            if all_done:
-                key = "awaiting_shipment" if awaiting else "done_all"
-            elif ci == running:
-                key = "running"
-            elif ci < here:
-                key = "passed"
-            elif ci == here:
-                key = ("current" if stuck and here_unstarted
-                       else "current_wait" if here_unstarted else "passed")
-            elif ci == here + 1 and not here_unstarted and running is None:
-                key = "current" if stuck else "current_wait"
-            else:
-                key = "future"
+            key = self.cell_key(st, ci)
             color = th[WF_STATUS_COLOR_KEY[key]]
             if picked:
                 color = _mix(color, th["sel_edge"], 0.45)
@@ -469,6 +452,70 @@ class WaterfallMatrix(QAbstractScrollArea):
             p.setBrush(Qt.NoBrush)
             p.drawRoundedRect(QRectF(c_first * cw + 1, y0 + 1, (c_last - c_first) * cw - 2, rh - 2), 5, 5)
 
+    # 2.7: where each cell stands - one place for the screen and for Excel
+    def row_state(self, row):
+        opmap = row["opmap"]
+        last_done = row["last_done_pos"]
+        running = row.get("running_pos")
+        last_rec = opmap.get(route_step(self.route[last_done])) if last_done >= 0 else None
+        here = row.get("here_pos")
+        if here is None:
+            here = last_done
+        here_unstarted = (here is not None and here not in (row.get("done_positions") or ())
+                          and running is None)
+        return dict(all_done=row["all_done"], awaiting=row.get("status") == "Awaiting Shipment",
+                    running=running, stuck=bool(last_rec and last_rec["rework"] > 0),
+                    here=here, here_unstarted=here_unstarted)
+
+    @staticmethod
+    def cell_key(st, ci):
+        here, here_unstarted, running = st["here"], st["here_unstarted"], st["running"]
+        if st["all_done"]:
+            return "awaiting_shipment" if st["awaiting"] else "done_all"
+        if ci == running:
+            return "running"
+        if ci < here:
+            return "passed"
+        if ci == here:
+            return ("current" if st["stuck"] and here_unstarted
+                    else "current_wait" if here_unstarted else "passed")
+        if ci == here + 1 and not here_unstarted and running is None:
+            return "current" if st["stuck"] else "current_wait"
+        return "future"
+
+    def route_spec(self, title, note):
+        """The route as it is shown (2.7): the info columns, then one column
+        per operation coloured by its state (day-theme colours, Excel is
+        white), running = booked/std hours, waiting = the word, rework
+        hours in the operation's cell."""
+        if not self.result or not self.route:
+            return None
+        th = qt_theme.theme("day")
+        cols = list(self.INFO_COLS) + [str(route_step(c)) for c in self.route]
+        widths = [90] * len(self.INFO_COLS) + [44] * len(self.route)
+        rows, cbg = [], {}
+        for ri, row in enumerate(self.rows):
+            st = self.row_state(row)
+            line = list(self._vals[ri])
+            for ci, col in enumerate(self.route):
+                key = self.cell_key(st, ci)
+                txt = ""
+                if key == "running":
+                    run = row.get("running") or {}
+                    txt = "%s/%s" % (fmt_hour(run.get("booked") or 0.0), fmt_hour(run.get("std") or 0.0))
+                elif key == "current_wait":
+                    txt = WORDS["waiting"]
+                rec = row["opmap"].get(route_step(col))
+                if rec and rec["rework"] > 0:
+                    txt = (txt + "  " if txt else "") + "RW %s h" % fmt_hour(rec["rework"])
+                line.append(txt)
+                c = th[WF_STATUS_COLOR_KEY[key]] if key != "future" else "#EEF1F5"
+                cbg[(ri, len(self.INFO_COLS) + ci)] = c
+            rows.append(line)
+        return dict(title=title, note=note, footer="", columns=cols, widths=widths, rows=rows,
+                    row_bg=[], row_bold=[], groups=[], merge_cols=[], cell_span={}, cell_bg=cbg,
+                    plain=set())
+
     def _rework_box(self, x0, y0, cw, rh):
         z = self.z()
         bw = max(12, min(cw - 8, int(26 * z)))
@@ -525,6 +572,8 @@ class WaterfallMatrix(QAbstractScrollArea):
             self.on_rework_click(*hit)
             return
         ctx.toggle_selected_serial(row["serial"])
+        if self.on_pick:
+            self.on_pick(loc[0])
 
     def mouseMoveEvent(self, e):
         loc = self._locate(e.position().toPoint())
@@ -596,18 +645,20 @@ class Page(QWidget):
         self.bar = FilterBar(week_start_fn=lambda: ctx.db.week_start("waterfall"),
                              part_multi=False, wip_label="By WIP part", wip_default=True,
                              with_wait_days=True, with_from_op=True,
-                             with_machines=True, machine_scope_fn=self.machine_scope)
+                             with_machines=True, machine_scope_fn=self.machine_scope,
+                             options_fold=True)
         self.bar.remember("waterfall")          # 2.1.1: last filters per account
         self.bar.changed.connect(self.schedule)
         self.bar.eng_grp_changed.connect(self.cascade)
         outer.addWidget(self.bar)
 
         # ---- view / options: one row (the design) ----
-        opts = QWidget()
-        of = FlowLayout(opts, 8)
+        # 2.7 (C1): the view options fold away with the filter bar's own
+        # (By WIP part, From op) behind the "Options" chip
+        add = self.bar.add_option
         self.unit = Seg([("Hours", "hours"), ("Days", "days")], "days")
         self.unit.changed.connect(lambda _v: self.schedule())
-        of.addWidget(hbox(label("Show", muted=True), self.unit, spacing=8))
+        add(hbox(label("Show", muted=True), self.unit, spacing=8))
         self.t_lead = Toggle("Lead time", slot=self.schedule)
         self.t_desc = Toggle("Op text", slot=self.schedule)
         self.t_rework = Toggle("+ rework", slot=self._rework_changed)
@@ -616,13 +667,13 @@ class Page(QWidget):
         self.t_dedupe = Toggle("One entry per op", checked=True, slot=self._dedupe_changed)
         for t in (self.t_lead, self.t_desc, self.t_rework, self.t_predict, self.t_noclean,
                   self.t_dedupe):
-            of.addWidget(t)
+            add(t)
         self.t_furthest = Toggle("Furthest along, top", slot=self.schedule)
         self.furthest_n = QSpinBox()
         self.furthest_n.setRange(1, 999)
         self.furthest_n.setValue(20)
         self.furthest_n.valueChanged.connect(self._furthest_changed)
-        of.addWidget(hbox(self.t_furthest, self.furthest_n, spacing=6))
+        add(hbox(self.t_furthest, self.furthest_n, spacing=6), self.t_furthest)
         # zoom of the matrix: - / + like every other page (25..100%)
         self.zoom = QSlider(Qt.Horizontal)
         self.zoom.setRange(25, 100)
@@ -638,7 +689,6 @@ class Page(QWidget):
                              button("+", icon_only=True,
                                     slot=lambda: self.zoom.setValue(self.zoom.value() + 5)),
                              spacing=6)
-        outer.addWidget(opts)
 
         # ---- the totals: slim, in the title row (v73) - the route gets the room ----
         self.k_wip = KpiInline("IN WIP", "accent", compact=True)
@@ -646,24 +696,44 @@ class Page(QWidget):
         self.k_work = KpiInline("IN WORK", "wf_green", compact=True)
         self.k_lead = KpiInline("AVG LEAD", None, compact=True)
         self.info_lbl = label("All dates", muted=True)
-        head.addSpacing(24)
-        for k in (self.k_wip, self.k_wait, self.k_work, self.k_lead):
-            head.addWidget(k)
-        head.addSpacing(8)
-        head.addWidget(self.info_lbl)
+        # 2.7 (C1): the totals in their own summary row under the filters,
+        # the title row keeps only the name and the Excel report
         head.addStretch(1)
+        # 2.7 (C1): the serial clicked, read in the detail panel at the right
+        self.insp = Inspector("Click a serial on the route to see it here.")
+        self.insp_next = QVBoxLayout()
+        self.insp.extra.addWidget(self.insp.section("NEXT"))
+        self.insp.extra.addLayout(self.insp_next)
+        self.insp.W = 270
+        self.insp.setFixedWidth(270)
+        head.addWidget(self.insp.make_toggle())
         head.addWidget(export_button(self.do_export))
+        krow = QWidget()
+        kf = FlowLayout(krow, 10)
+        for k in (self.k_wip, self.k_wait, self.k_work, self.k_lead):
+            kf.addWidget(k)
+        # the note centred on the KPI pills' line (FlowLayout sets items at the top)
+        info_box = QWidget()
+        ib = QVBoxLayout(info_box)
+        ib.setContentsMargins(4, 0, 0, 0)
+        ib.addStretch(1)
+        ib.addWidget(self.info_lbl)
+        ib.addStretch(1)
+        info_box.setFixedHeight(self.k_wip.sizeHint().height())
+        kf.addWidget(info_box)
+        outer.addWidget(krow)
         # kept for the tests and the old caption: IN WIP and its note
         self.wip_count = self.k_wip.val
         self.wip_note = label("")
 
         # ---- the route ----
         self.grid = ModuleGrid()
-        outer.addWidget(self.grid)
-        self.mcard = ModuleCard("Route", "", on_export=self.do_export)
+        outer.addWidget(with_inspector(self.grid, self.insp))
+        self.mcard = ModuleCard("Route", "", on_export=self.export_route_view)
         self.mcard.add_extra(self.zoom_box)
         self.matrix = WaterfallMatrix()
         self.matrix.on_rework_click = self.open_rework
+        self.matrix.on_pick = self.inspect_row
         self.matrix.on_ctrl_wheel = lambda d: self.zoom.setValue(self.zoom.value() + d * 5)
         self.mcard.content_lay.addWidget(self.matrix)
         self.legend_sw = []
@@ -896,6 +966,7 @@ class Page(QWidget):
         avg = all_time.get("total_avg_hours")
         self.k_lead.set(("%s %s" % (format_wf_hours(avg, unit), "d" if unit == "days" else "h"))
                         if avg is not None else "-")
+        self.inspect_selected()
         self.mcard.title_lbl.setText("Route · %s" % self.last["part_disp"])
         self.mcard.set_sub("%d serials%s" % (len(view["rows"]), "" if self.bar.wip.isChecked()
                                              else " · WIP filter off"))
@@ -903,6 +974,113 @@ class Page(QWidget):
                    % (self.last["part_disp"], lbl, len(view["rows"]), len(view["route"])))
 
     # ---------------------------------------------------------------
+    # 2.7 (C1): the detail panel - read from the row as the route shows it
+    def inspect_selected(self):
+        sk = ctx.selected_serial
+        for i, r in enumerate(self.matrix.rows):
+            if sk and r.get("serial_key") == sk:
+                self.inspect_row(i)
+                return
+        self.insp.show_empty("SERIAL", "")
+        self._fill_next([])
+
+    def _fill_next(self, items):
+        while self.insp_next.count():
+            w = self.insp_next.takeAt(0).widget()
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+        th = ctx.TH
+        for op, desc in items:
+            row = hbox(label(str(op), muted=True), None, label(str(desc)))
+            self.insp_next.addWidget(row)
+        if not items:
+            self.insp_next.addWidget(label("-", muted=True))
+
+    @staticmethod
+    def _with_unit(v, unit):
+        """The cell's own text, its unit after it when it is a number."""
+        v = "" if v is None else str(v)
+        if not v:
+            return "-"
+        return ("%s %s" % (v, unit)) if re.match(r"^[\d.,]+$", v) else v
+
+    def inspect_row(self, ri):
+        m = self.matrix
+        if not ctx.selected_serial or not (0 <= ri < len(m.rows)):
+            self.insp.show_empty("SERIAL", "")
+            self._fill_next([])
+            return
+        row, route = m.rows[ri], m.route
+        vals = m._vals[ri]
+        n = len(route)
+        done = len(row.get("done_positions") or ())
+        reworks = [rec for rec in (row.get("opmap") or {}).values()
+                   if rec and (rec.get("rework") or 0) > 0]
+        rw_h = sum(rec["rework"] for rec in reworks)
+        st = status_text(row)
+        col = None
+        if row.get("running") is not None:
+            col = ctx.TH["wf_running"]
+        elif (row.get("waiting_hours") or 0) > 0 and not row.get("all_done"):
+            col = ctx.TH["wf_wait"]
+        unit = "d" if m.unit == "days" else "h"
+        rows = [("Part", self.last.get("part_disp") or ""),
+                ("Status", st, col),
+                ("Current op", vals[1]),
+                ("Progress", "%d of %d" % (done, n)),
+                ("Waiting", self._with_unit(vals[3], unit)),
+                ("Remaining", self._with_unit(vals[4], unit)),
+                ("Rework", ("%d · %s h" % (len(reworks), fmt_hour(rw_h))) if reworks else "none",
+                 ctx.TH["danger"] if reworks else None)]
+        self.insp.set_rows("SERIAL", row["serial"], rows)
+        # the next two steps of the route after the one it is at (the rule
+        # CURRENT OP is read by - wf_current_op)
+        nxt = []
+        dp = set(row.get("done_positions") or ())
+        if not row.get("all_done") and n:
+            cur = row.get("running_pos")
+            if cur is None:
+                here = row.get("here_pos")
+                if here is None:
+                    here = row.get("last_done_pos", -1)
+                if here is None or here < 0:
+                    cur = -1
+                elif here in dp and here + 1 < n:
+                    cur = here + 1
+                else:
+                    cur = here
+            for pp in range(cur + 1, n):
+                if pp not in dp:
+                    nxt.append((route[pp].get("label") or route[pp]["op"], route[pp].get("desc") or ""))
+                if len(nxt) == 2:
+                    break
+        self._fill_next(nxt)
+
+    def show_serial(self, serial_no, part_no):
+        """From the RW page: this serial's part on the route, the serial picked."""
+        ctx.set_selected_serial(serial_no)
+        ctx.hooks["show_page"](ctx.hooks["page_index"]("wf"))
+        key = norm_text(part_no or "")
+        pk = next((p for p in self.bar.parts.buttons if p == key or
+                   norm_text(self.bar.parts.label_of(p)) == key), None)
+        if pk is None:
+            ctx.status("%s is not on the Waterfall's part list (engineer / group filter)" % part_no)
+            return
+        if self.bar.parts.get_selected() != pk:
+            self.bar.parts.set_single(pk)
+            self.bar.paint_chips()
+            self.refresh(force=True)
+        ctx.set_selected_serial(serial_no)
+        self.inspect_selected()
+        ri = next((i for i, r in enumerate(self.matrix.rows)
+                   if ctx.selected_serial and r.get("serial_key") == ctx.selected_serial), None)
+        if ri is None:
+            ctx.status("Serial %s is not in the Waterfall's current view (its filters)" % serial_no)
+        else:             # the picked serial's row brought into view
+            vb = self.matrix.verticalScrollBar()
+            vb.setValue(max(0, ri * self.matrix.row_h() - vb.pageStep() // 3))
+
     def do_export(self):
         pk = self.bar.parts.get_selected()
         if not pk:
@@ -921,10 +1099,30 @@ class Page(QWidget):
             return
         try:
             export_waterfall_to_excel(result, path, disp, self.unit.get(), self.last["label"])
+            # 2.7: the route as it is shown, after the report's own sheets
+            rs = self.route_spec()
+            if rs and rs.get("rows"):
+                export_tables(path, [("ROUTE AS SHOWN", rs)], append=True)
         except Exception as e:
             QMessageBox.critical(self, "Export failed", "%s\n\n%s" % (e, traceback.format_exc()))
             return
         ctx.status("Exported: " + path)
+
+    def route_spec(self):
+        if not self.last.get("view") or self.last.get("part") != self.bar.parts.get_selected():
+            return None
+        legend = "  ·  ".join("%s" % t for _k, t in LEGEND)
+        unit = "days" if self.unit.get() == "days" else "hours"
+        return self.matrix.route_spec("WATERFALL - %s" % (self.last["part_disp"] or ""),
+                                      "%s  |  WAITING / REMAINING in %s  |  colours: %s"
+                                      % (self.info_lbl.text(), unit, legend))
+
+    def export_route_view(self):
+        if not self.route_spec():
+            QMessageBox.warning(self, "Nothing to export", "Pick a part first.")
+            return
+        export_view_dialog(self, "Waterfall_route_%s" % (self.last["part_disp"] or ""),
+                           lambda: [("ROUTE AS SHOWN", self.route_spec())])
 
     def refresh_theme(self):
         self.paint_legend()

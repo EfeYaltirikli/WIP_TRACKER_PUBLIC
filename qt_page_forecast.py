@@ -10,10 +10,13 @@ shows the real load.  See wip_core.forecast_load for the arithmetic.
 
 import datetime
 import json
+import math
 
-from PySide6.QtCore import Qt, QTimer, QPoint
+from PySide6.QtCore import Qt, QTimer, QPoint, QPointF, QRectF
+from PySide6.QtGui import QPainter, QColor, QPen, QFont
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QMessageBox,
-                               QFileDialog, QSpinBox, QDialog, QLineEdit, QCheckBox, QFrame, QLabel)
+                               QFileDialog, QSpinBox, QDialog, QLineEdit, QCheckBox, QFrame, QLabel,
+                               QSizePolicy, QToolTip)
 
 from wip_core import (ALL, WEEKDAY_NAMES, _hhmm, _mmhh, allowed_part_keys, capacity_from,
                       iso_year_week, week_offset, capacity_units_by_group, day_shift_hours,
@@ -21,7 +24,8 @@ from wip_core import (ALL, WEEKDAY_NAMES, _hhmm, _mmhh, allowed_part_keys, capac
                       save_shift_schedule, set_manual_capacity)
 from qt_widgets import (ctx, LazyRefresh, Splitter, Card, ModuleCard, DataTable, FilterBar, Toggle, Seg,
                         FlowLayout, MultiSelect, label, button, hbox, ZoomControl, IconButton,
-                        ModuleGrid, page_layout, page_head, export_button, heat_color)
+                        ModuleGrid, page_layout, page_head, export_button, heat_color,
+                        table_spec, export_tables, export_view_dialog)
 from qt_forecast_tools import ToolNeedView
 
 
@@ -156,6 +160,139 @@ def load_level(f):
     return heat_color(1.0)
 
 
+class LoadChart(QFrame):
+    """2.7 (C1): one machine group's days as bars - the bar is the load,
+    green / amber / red as the table, a dashed line at 100 %; a day
+    without capacity (weekend, no shift) is shaded.  Hover: the day."""
+
+    H = 168
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("LoadChart")
+        self.name, self.days = "", []
+        self.setFixedHeight(self.H)
+        self.setMinimumWidth(300)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setMouseTracking(True)
+
+    def set_data(self, name, days):
+        """days: [(date, load fraction or None = no capacity, hover text)]"""
+        self.name, self.days = name, list(days)
+        self.update()
+
+    def peak(self):
+        return max([f for _d, f, _t in self.days if f is not None] or [0.0])
+
+    def _geom(self):
+        x0, pr, pt, pb = 12, 44, 34, 22
+        return x0, pt, max(10, self.width() - x0 - pr), self.height() - pt - pb
+
+    def _slot(self, x):
+        x0, _y0, w, _h = self._geom()
+        n = len(self.days)
+        if not n or x < x0 or x > x0 + w:
+            return None
+        return min(n - 1, int((x - x0) / (w / n)))
+
+    def mouseMoveEvent(self, ev):
+        i = self._slot(ev.position().x())
+        if i is None:
+            QToolTip.hideText()
+            return
+        QToolTip.showText(ev.globalPosition().toPoint(), self.days[i][2], self)
+
+    def paintEvent(self, ev):
+        th = ctx.TH
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = self.rect().adjusted(0, 0, -1, -1)
+        p.setPen(QPen(QColor(th["border"]), 1))
+        p.setBrush(QColor(th["card"]))
+        p.drawRoundedRect(QRectF(r), 10, 10)
+        f = QFont(self.font())
+        f.setPointSizeF(10)
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(QColor(th["text"]))
+        p.drawText(QRectF(12, 8, self.width() - 24, 20), Qt.AlignLeft | Qt.AlignVCenter, self.name)
+        tw = p.fontMetrics().horizontalAdvance(self.name)
+        pk = self.peak()
+        f.setBold(False)
+        f.setPointSizeF(8.5)
+        p.setFont(f)
+        p.setPen(QColor(th["muted"]))
+        p.drawText(QRectF(20 + tw, 8, 160, 20), Qt.AlignLeft | Qt.AlignVCenter,
+                   "peak %d%%" % round(pk * 100))
+        over = pk > 1.0
+        p.setPen(QColor(load_level(2.0) if over else load_level(0.5)))
+        p.drawText(QRectF(12, 8, self.width() - 24, 20), Qt.AlignRight | Qt.AlignVCenter,
+                   "over capacity" if over else "fits")
+        x0, y0, w, h = self._geom()
+        n = len(self.days)
+        if not n:
+            p.end()
+            return
+        top = max(1.15, pk * 1.05)
+        slot = w / n
+        bw = max(2.0, slot * 0.72)
+        shade = QColor(th["muted"])
+        shade.setAlpha(28)
+        for i, (_d, fr, _t) in enumerate(self.days):
+            x = x0 + slot * i + (slot - bw) / 2
+            if fr is None:
+                p.fillRect(QRectF(x0 + slot * i, y0, slot, h), shade)
+                continue
+            if fr <= 0:
+                continue
+            bh = h * min(fr, top) / top
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(load_level(fr)))
+            p.drawRoundedRect(QRectF(x, y0 + h - bh, bw, bh), 1.5, 1.5)
+        y100 = y0 + h - h / top
+        pen = QPen(QColor(th["muted"]), 1, Qt.DashLine)
+        p.setPen(pen)
+        p.drawLine(QPointF(x0, y100), QPointF(x0 + w + 4, y100))
+        p.setPen(QColor(th["muted"]))
+        p.drawText(QRectF(x0 + w + 6, y100 - 8, 40, 16), Qt.AlignLeft | Qt.AlignVCenter, "100%")
+        step = max(1, int(math.ceil(n / 6.0)))
+        for i in range(0, n, step):
+            d = self.days[i][0]
+            p.drawText(QRectF(x0 + slot * i, y0 + h + 4, 60, 16), Qt.AlignLeft | Qt.AlignVCenter,
+                       d.strftime("%d.%m"))
+        p.end()
+
+
+class LoadCharts(QWidget):
+    """The machine groups' LoadCharts, two to a row."""
+
+    def __init__(self):
+        super().__init__()
+        self.grid = QGridLayout(self)
+        self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setSpacing(10)
+        self.charts = []
+        self.data = []
+
+    def set_groups(self, data):
+        """data: [(group, [(date, fraction or None, hover text)])]"""
+        self.data = list(data)
+        while len(self.charts) < len(data):
+            self.charts.append(LoadChart())
+        for i, c in enumerate(self.charts):
+            self.grid.removeWidget(c)
+            if i < len(data):
+                c.set_data(*data[i])
+                self.grid.addWidget(c, i // 2, i % 2)
+                c.show()
+            else:
+                c.hide()
+
+    def over(self):
+        return [g for g, days in self.data
+                if max([f for _d, f, _t in days if f is not None] or [0.0]) > 1.0]
+
+
 class Page(QWidget):
     def __init__(self):
         super().__init__()
@@ -174,13 +311,17 @@ class Page(QWidget):
         self.mtimer.timeout.connect(self.apply_manual)
 
         outer = page_layout(self)
+        # 2.7 (C1): LOAD / TOOL NEED and the settings sit in the head
+        self.view_sel = Seg([("Load", "load"), ("Tool need", "tool")], "load")
+        self.view_sel.changed.connect(lambda _v: self.on_view())
+        self.menu_btn = button("⚙  Forecast settings  ▾", slot=self.open_menu)
         page_head(outer, "Forecast", "Expected load per machine group, day by day",
-                  export_button(self.do_export))
+                  self.view_sel, self.menu_btn, export_button(self.do_export))
 
         # a forecast is "this many days ahead", not a date range
         self.bar = FilterBar(week_start_fn=lambda: ctx.db.week_start("forecast"), part_multi=True,
                              with_time=False, with_wait_days=True, wait_days_drop=True,
-                             wait_days_default=30, wip_label="By WIP parts")
+                             wait_days_default=30, wip_label="By WIP parts", options_fold=True)
         self.bar.wip.setChecked(True)
         self.bar.remember("forecast")          # 2.1.1: last filters per account
         self.bar.changed.connect(self.schedule)
@@ -235,7 +376,6 @@ class Page(QWidget):
         ml.addWidget(pct_row, 5, 0, 1, 2)
         self.load_only.append(pct_row)
         ml.addWidget(hbox(self.t_others, None), 6, 0, 1, 2)
-        self.menu_btn = button("⚙  Forecast settings  ▾", slot=self.open_menu)
         self.chips_box = QWidget()
         self.chips_lay = FlowLayout(self.chips_box, 6)
         self.zoom = ZoomControl(lambda: [self.table] + (
@@ -243,12 +383,8 @@ class Page(QWidget):
             if getattr(self, "tools_view", None) is not None else []))
         # 2.5.0: LOAD (machine groups) or TOOL NEED (chosen operations,
         # parts coming and the tools they use) - same filters, same settings
-        self.view_sel = Seg([("Load", "load"), ("Tool need", "tool")], "load")
-        self.view_sel.changed.connect(lambda _v: self.on_view())
         srow = QHBoxLayout()
         srow.setSpacing(8)
-        srow.addWidget(self.view_sel)
-        srow.addWidget(self.menu_btn)
         srow.addWidget(self.chips_box, 1)
         srow.addWidget(self.zoom)
         outer.addLayout(srow)
@@ -261,8 +397,13 @@ class Page(QWidget):
 
         self.grid = ModuleGrid()
         outer.addWidget(self.grid)
-        self.load = ModuleCard("Load", "bar = load · dashed line = 100 % capacity")
+        self.load = ModuleCard("Load", "bar = load · dashed line = 100 % capacity",
+                               on_export=self.export_load_view)
         self.load.fold_btn.hide()
+        # 2.7 (C1): the load as a chart per machine group, or the table
+        self.look = Seg([("Charts", "charts"), ("Table", "table")], "charts")
+        self.look.changed.connect(lambda _v: self.draw())
+        self.load.add_extra(self.look)
         self.group_btn = button("Machine groups: ALL", slot=self.pick_groups)
         self.load.add_extra(self.group_btn)
         self.load.add_extra(IconButton("user", "", self.toggle_editor, text="  Machines / people"))
@@ -270,6 +411,9 @@ class Page(QWidget):
         self.table.tiles = True
         self.table.fit_rows(24)
         self.load.content_lay.addWidget(self.table)
+        self.charts = LoadCharts()
+        self.charts.hide()
+        self.load.content_lay.addWidget(self.charts)
         self.note_lbl = label("", muted=True)
         self.note_lbl.setWordWrap(True)
         self.note_lbl.hide()
@@ -325,6 +469,9 @@ class Page(QWidget):
             ll.addWidget(hbox(sw, label(text, muted=True), spacing=6))
         ll.addWidget(label("weekend / no shift days are shaded", muted=True))
         ll.addStretch(1)
+        # 2.7 (C1): one line of what the forecast says
+        self.sum_lbl = label("", muted=True)
+        ll.addWidget(self.sum_lbl)
         leg.setStyleSheet("font-size: 8.5pt;")
         outer.addWidget(leg)
         self.paint_legend()
@@ -347,6 +494,13 @@ class Page(QWidget):
             if it.widget():
                 it.widget().hide()          # 2.5.0: gone at once, not at the next idle
                 it.widget().deleteLater()
+        for t in self.chip_texts():
+            c = QLabel(t)
+            c.setStyleSheet("background: %s; color: %s; border-radius: 12px; padding: 4px 10px; "
+                            "font-size: 9pt;" % (ctx.TH["sel_row"], ctx.TH["text"]))
+            self.chips_lay.addWidget(c)
+
+    def chip_texts(self):
         tags = ["%d days" % self.days.value(), self.mode.label(),
                 "Rows: " + self.rows_sel.label().lower(),
                 "Capacity: " + self.source.label(), "Cell: " + self.show_sel.label().lower()]
@@ -356,11 +510,7 @@ class Page(QWidget):
             tags = [t for t in tags if not t.startswith(("Rows:", "Cell:", "Show %"))]
         if self.t_others.isChecked() and self.chosen_parts() is not None:
             tags.append("Rest still use the machines")
-        for t in tags:
-            c = QLabel(t)
-            c.setStyleSheet("background: %s; color: %s; border-radius: 12px; padding: 4px 10px; "
-                            "font-size: 9pt;" % (ctx.TH["sel_row"], ctx.TH["text"]))
-            self.chips_lay.addWidget(c)
+        return tags
 
     # ---------------------------------------------------------------
     def showEvent(self, ev):
@@ -712,6 +862,9 @@ class Page(QWidget):
         self.paint_chips()
         if not groups:
             self.table.clear()
+            self.charts.set_groups([])
+            self.show_look(False)
+            self.sum_lbl.setText("")
             self.note_lbl.setText("Nothing to forecast: no machine groups with both a capacity "
                                   "and work on the way.")
             return
@@ -738,11 +891,14 @@ class Page(QWidget):
             return (c.get("with_queue", c.get("waiting", 0.0)) if machine_mode
                     else c.get("waiting", 0.0))
 
+        self.paint_charts(data, days, groups, load)
         if self.rows_sel.get() != "machine":
+            self.show_look(False)
             self.table.row_base = 30
             self.table.cell_loadbar = {}
             self.draw_by_part(data, days, groups, ne, machine_mode)
             return
+        self.show_look(True)
         # v69 (FC4): each day a bar of the load, a dashed line at 100%
         self.table.row_base = 42
         bars = {}
@@ -816,6 +972,99 @@ class Page(QWidget):
         self.note_lbl.setText("")
         ctx.status("Forecast   |   %d day(s) ahead   |   %d machine group(s)"
                    % (len(days), len(groups)))
+
+    # ---- 2.7 (C1): the charts ----
+    def show_look(self, machine_rows):
+        """Charts only read machine groups; by part it is the table."""
+        self.look.setVisible(machine_rows)
+        charts = machine_rows and self.look.get() == "charts"
+        self.charts.setVisible(charts)
+        self.table.setVisible(not charts)
+
+    def paint_charts(self, data, days, groups, load):
+        out = []
+        for g in groups:
+            line = []
+            for d in days:
+                c = data["plan"].get((g, d))
+                if not c or not c["capacity"]:
+                    line.append((d, None, "%s  %s\nno capacity this day" % (g, d.strftime("%d.%m %a"))))
+                    continue
+                fr = load(c) / c["capacity"]
+                line.append((d, fr, "%s  %s\n%.0f h of %.0f h  ·  %d%%" % (
+                    g, d.strftime("%d.%m %a"), load(c), c["capacity"], round(fr * 100))))
+            out.append((g, line))
+        self.charts.set_groups(out)
+        over = len(self.charts.over())
+        self.sum_lbl.setText("%d machine group%s  ·  %d over capacity in the next %d days" % (
+            len(groups), "" if len(groups) == 1 else "s", over, len(days)))
+
+    def load_spec(self):
+        if not self.table.columns:
+            return None
+        return table_spec(self.table, "FORECAST · LOAD AS SHOWN", self._note())
+
+    def charts_spec(self):
+        """Each machine group's days as numbers (load %) and its chart:
+        three columns per group so each bar keeps its colour."""
+        data = self.charts.data
+        if not data:
+            return None
+        days = [d for d, _f, _t in data[0][1]]
+        cols = ["DAY"]
+        series_cols = []
+        for g, _line in data:
+            i = len(cols)
+            cols += ["%s · ≤70 %%" % g, "%s · ≤100 %%" % g, "%s · over" % g]
+            series_cols.append((g, i))
+        cols.append("100 % LINE")
+        rows = []
+        for k, d in enumerate(days):
+            r = [d.strftime("%d.%m")]
+            for _g, line in data:
+                fr = line[k][1]
+                v = None if fr is None else round(fr * 100)
+                r += [v if fr is not None and fr <= 0.7 else None,
+                      v if fr is not None and 0.7 < fr <= 1.0 else None,
+                      v if fr is not None and fr > 1.0 else None]
+            r.append(100)
+            rows.append(r)
+        from openpyxl.utils import get_column_letter
+        right = len(cols) + 2
+        charts = []
+        for n, (g, i) in enumerate(series_cols):
+            charts.append(dict(
+                title="%s  ·  peak %d%%" % (g, round(max([f for _d, f, _t in data[n][1]
+                                                          if f is not None] or [0]) * 100)),
+                cats=0, y_title="load %", y_format="0",
+                series=[(i, load_level(0.5)), (i + 1, load_level(0.9)), (i + 2, load_level(2.0))],
+                line=(len(cols) - 1, "#8A94A3"), width=19, height=7.5, legend="r",
+                names=["≤ 70 %", "≤ 100 %", "over capacity"],
+                anchor="%s%d" % (get_column_letter(right + (n % 2) * 12), 3 + (n // 2) * 17)))
+        return dict(title="FORECAST · LOAD CHARTS (load % per day)", note=self._note(),
+                    footer="", columns=cols, widths=[80] + [70] * (len(cols) - 1), rows=rows,
+                    row_bg=["a" if i % 2 == 0 else "b" for i in range(len(rows))],
+                    row_bold=[], groups=[], merge_cols=[], cell_span={}, cell_bg={}, plain=set(),
+                    numeric=list(range(1, len(cols))), num_format="0", chart=charts,
+                    fit_page=True)
+
+    def _note(self):
+        return "   |   ".join([t for t in (
+            ", ".join(self.chip_texts()), self.bar.summary() if hasattr(self.bar, "summary") else "",
+            self.sum_lbl.text()) if t])
+
+    def load_sheets(self):
+        out = [("LOAD AS SHOWN", self.load_spec())]
+        # the charts only when they are what the card shows
+        if self.rows_sel.get() == "machine" and self.look.get() == "charts":
+            out.append(("LOAD CHARTS", self.charts_spec()))
+        return out
+
+    def export_load_view(self):
+        if self.tool_view():
+            return self.export_tools()
+        export_view_dialog(self, "Forecast_load_%s" % datetime.date.today().isoformat(),
+                           self.load_sheets)
 
     def waiting_that_day(self, data, d):
         shown = self.state.get("view_parts")
@@ -947,6 +1196,9 @@ class Page(QWidget):
                                  for d in data["days"]])
                 ws.append([])
             wb.save(path)
+            extra = [s for s in self.load_sheets() if s[1] and s[1].get("columns")]
+            if extra:
+                export_tables(path, extra, append=True)
         except Exception as e:
             QMessageBox.critical(self, "Export failed", str(e))
             return

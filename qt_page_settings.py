@@ -20,7 +20,7 @@ import os
 import sqlite3
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QColor
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QComboBox, QSpinBox,
                                QDoubleSpinBox, QMessageBox, QDialog, QLineEdit, QListWidget,
                                QListWidgetItem, QFileDialog, QPlainTextEdit, QFrame, QPushButton,
@@ -37,7 +37,8 @@ from wip_core import (DATASET_LABEL, DATASET_ORDER, UPLOAD_ROWS, MAPPING_VERSION
                       wf_canonical_from_sap, wf_read_traveler, write_db_pointer,
                       check_part_merges, merge_name, norm_text)
 from qt_widgets import (ctx, Card, DataTable, Toggle, Seg, FlowLayout, label, button, hbox,
-                        IconButton, page_layout, page_head, draw_icon, DecimalSpin)
+                        IconButton, page_layout, page_head, draw_icon, DecimalSpin,
+                        export_view_dialog, plain_text)
 from qt_theme import MONO
 
 PAGE_WEEK_PAGES = [("analysis", "RW Analysis"), ("cause", "Cause Op"), ("waterfall", "Waterfall"),
@@ -468,6 +469,10 @@ class Section(QWidget):
 NAV_ICONS = {"load": "upload", "health": "heart", "clean": "wand", "rules": "lines",
              "week": "calendar", "merge": "merge", "shared": "db", "startup": "clock",
              "users": "users", "sessions": "monitor", "idle": "power"}
+# 2.7 (C1): each line's icon on a small coloured tile, as macOS settings
+NAV_TILES = {"load": "#0A84FF", "health": "#FF375F", "clean": "#32ADE6", "rules": "#FF453A",
+             "week": "#BF5AF2", "merge": "#8E8E93", "shared": "#8E8E93", "startup": "#30D158",
+             "users": "#5E5CE6", "sessions": "#40C8E0", "idle": "#FF9F0A"}
 
 
 class NavItem(QPushButton):
@@ -485,8 +490,17 @@ class NavItem(QPushButton):
         from PySide6.QtGui import QPainter
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        draw_icon(p, NAV_ICONS.get(self.key, "settings"), 22, self.height() / 2,
-                  ctx.TH["text"] if self.isChecked() else ctx.TH["muted"], 1.4)
+        from PySide6.QtCore import QRectF
+        cy = self.height() / 2
+        tile = NAV_TILES.get(self.key)
+        if tile:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(tile))
+            p.drawRoundedRect(QRectF(11, cy - 11, 22, 22), 6, 6)
+            draw_icon(p, NAV_ICONS.get(self.key, "settings"), 22, cy, "#FFFFFF", 1.4)
+        else:
+            draw_icon(p, NAV_ICONS.get(self.key, "settings"), 22, cy,
+                      ctx.TH["text"] if self.isChecked() else ctx.TH["muted"], 1.4)
         p.end()
 
 
@@ -504,7 +518,8 @@ class DsTile(QFrame):
         lay.setContentsMargins(12, 8, 12, 8)
         lay.setSpacing(0)
         self.name = label(SHORT[key])
-        self.name.setStyleSheet("font-weight: 700;")
+        self.name.setStyleSheet("font-weight: 700; font-size: 9pt;")
+        self.name.setToolTip(SHORT[key])
         self.n = QLabel("0")
         self.span = label("—", muted=True)
         for w in (self.name, self.n, self.span):
@@ -670,7 +685,12 @@ class Page(QWidget):
         tl_.setContentsMargins(0, 0, 0, 0)
         tl_.setSpacing(14)
         arrow = QLabel("↑")
-        arrow.setStyleSheet("font-size: 22pt; color: %s;" % ctx.TH["accent"])
+        # 2.7 (C1): the arrow on a blue tile
+        arrow.setObjectName("UpTile")
+        arrow.setFixedSize(40, 40)
+        arrow.setAlignment(Qt.AlignCenter)
+        arrow.setStyleSheet("QLabel#UpTile { font-size: 17pt; font-weight: 700; color: #FFFFFF; "
+                            "background: #0A84FF; border-radius: 9px; }")
         tl_.addWidget(arrow)
         txt = QVBoxLayout()
         txt.setSpacing(2)
@@ -699,6 +719,8 @@ class Page(QWidget):
         b_wipe = button("Delete everything...", danger=True, slot=self.wipe)
         store.add_action(b_trav)
         store.add_action(b_wipe)
+        # 2.7 (C1): the table as shown, to Excel (reading only - not admin)
+        store.add_action(IconButton("download", "Export to Excel", self.export_stored))
         self.store_grid = QGridLayout()
         self.store_grid.setHorizontalSpacing(16)
         self.store_grid.setVerticalSpacing(4)
@@ -1043,6 +1065,22 @@ class Page(QWidget):
         if key == "flags":
             return len(ctx.db.flag_all())
         return ctx.db.counts()[key]
+
+    def stored_spec(self):
+        rows = []
+        for key, (n, d0, d1) in self.store_rows.items():
+            t = n.text().replace(" ", "").replace("\u00a0", "")
+            rows.append([SHORT[key], int(t) if t.isdigit() else n.text(), d0.text().replace("—", ""),
+                         d1.text().replace("—", "")])
+        note = "   ".join(t for t in (self.extra_lbl.text(), self.warn_lbl.text()) if t)
+        return dict(title="DATA & SETTINGS · STORED DATA", note=plain_text(note), footer="",
+                    columns=["DATASET", "ROWS", "FROM", "TO"], widths=[200, 90, 110, 110],
+                    rows=rows, row_bg=["a" if i % 2 == 0 else "b" for i in range(len(rows))],
+                    row_bold=[], groups=[], merge_cols=[], cell_span={}, cell_bg={}, plain=set(),
+                    numeric=[1], num_format="0")
+
+    def export_stored(self):
+        export_view_dialog(self, "Stored_data", lambda: [("STORED DATA", self.stored_spec())])
 
     def refresh_status(self):
         c = ctx.db.counts()

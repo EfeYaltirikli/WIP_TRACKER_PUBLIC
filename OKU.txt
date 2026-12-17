@@ -1,4 +1,4 @@
-WIP TRACKER 2.6.2 - YENI TASARIM (Qt / PySide6)
+WIP TRACKER 2.7.0 - YENI TASARIM (Qt / PySide6)
 =============================================
 
 Bu surum ekranlari bastan yeni tasarimla (Qt) kurar.  Veri, hesaplar ve
@@ -16,7 +16,9 @@ eski surumle yan yana calisabilir.
    derlemesine girmez.)
 
 2) KURULUM (bir kere, Windows cmd):
-    py -m pip install PySide6 openpyxl
+    py -m pip install PySide6 openpyxl pillow
+  (pillow 2.7.0 ile geldi: B1000 Live'in Excel'ine planin resmini koyar.
+   Yoksa program yine calisir, yalniz o resim sayfasi cikmaz.)
   Eski .xls (Excel 97-2003) dosyalari icin:
     py -m pip install xlrd
   Kontrol (derlemede kullanilan AYNI py ile):
@@ -76,6 +78,35 @@ eski surumle yan yana calisabilir.
   qt_forecast_tools.py Forecast > Tool need (2.5.0)
   qt_page_acc.py       Custom Analysis
   qt_page_settings.py  Data & Settings (ADMIN bolumu yalniz admin/co-admin)
+
+
+============================================================
+2.7.0  -  YENI GORUNUM, HER SAYFA EXCEL'E, YENI IKON (17.12.2026)
+--------------------------------------------------------------------------------
+  * Hesaplar ve veritabani DEGISMEDI: wip_core.py 2.6.2 ile birebir ayni
+    dosya.  Veritabanina bir sey yapmaniz gerekmez.
+  * DERLEMEDEN ONCE bir kez:  py -m pip install pillow
+  * GORUNUM: tum sayfalar ayni koyu, sade tasarimda.  Solda bolumlu menu
+    (dar pencerede yalniz ikonlar).  Ana filtreler hep gorunur; sayfanin
+    kendi secenekleri "Options" dugmesinin altinda katlanir.
+  * EXCEL: her sayfa ve her kart ekranda gorundugu gibi Excel'e cikar
+    ("... AS SHOWN" sayfalari); grafikler Excel grafigi olarak gelir.
+    Eski Excel sayfalari yerinde durur.
+  * RW Analysis: secilen kaydin ayrintisi ve 12 haftalik grafigi sagda,
+    "Open in Waterfall" ile o seriye gidilir.
+  * Cause Op: operasyon listesi + secilen operasyonun zaman grafigi
+    (4 hafta / 3 ay / 12 hafta / 1 yil / tumu).
+  * Lead Time: ozet satiri; grafikler tam genislikte; Route profile >
+    Groups yenilemeden sonra artik bos kalmaz.
+  * Part Bottleneck: gun gun tablosunda Description dar; tam metin fare
+    ustune gelince cikar.
+  * MRB / Scrap / TECO: listede tur adi ve noktasi kendi renginde.
+  * B1000 Live: Excel'e plan, yerdeki parcalar, secili tezgah ve planin
+    resmi cikar.
+  * Forecast: grup basina yuk grafikleri (Charts / Table dugmesi).
+  * Custom: pano, gunluk rapor ve haftalik hedef Excel'e cikar.
+  * YENI IKON ve sol ust logo.  Gorev cubugu bir sure eski ikonu
+    gosterebilir (Windows ikonlari hatirlar); oturumu kapatip acin.
 
 
 ============================================================

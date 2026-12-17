@@ -27,7 +27,8 @@ from wip_core import (ALL, USER_NOTE_COLORS, allowed_part_keys, parts_for_serial
                       time_mode_to_date_range)
 import qt_theme
 from qt_widgets import (ModuleCard, ctx, Card, DataTable, FilterBar, Seg, Toggle, label, button,
-                        hbox, autofit_columns, page_head, IconButton, DateField)
+                        hbox, autofit_columns, page_head, IconButton, DateField, export_button,
+                        table_spec, export_tables, export_view_dialog)
 
 KINDS = ("teco", "mrb", "scrap", "repair", "note")
 ALL_KINDS = ("teco", "mrb", "mrbent", "scrap", "repair", "note", "fixed")
@@ -123,7 +124,13 @@ class Page(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(26, 18, 26, 14)
         outer.setSpacing(12)
-        page_head(outer, "MRB / Scrap / TECO", "Flagged serials, their outcome and counts by part group")
+        # 2.7 (C1): "By part group" and the full Excel report in the title row
+        self.grp_btn = button("By part group  ▾", slot=self.toggle_groups)
+        self.grp_btn.setMinimumHeight(36)
+        exp = export_button(self.export_flags)
+        exp.setToolTip("Every MRB / SCRAP / TECO record, then the list and the part groups as shown")
+        page_head(outer, "MRB / Scrap / TECO", "Flagged serials, their outcome and counts by part group",
+                  self.grp_btn, exp)
 
         # ---- filters ----
         self.bar = FilterBar(week_start_fn=lambda: ctx.db.week_start("mrbscrap"),
@@ -145,9 +152,6 @@ class Page(QWidget):
             b.on_click = self.box_clicked
             self.boxes[k] = b
             krow.addWidget(b, 1)
-        self.grp_btn = button("By part group  ▾", slot=self.toggle_groups)
-        self.grp_btn.setMinimumHeight(60)
-        krow.addWidget(self.grp_btn)
         outer.addLayout(krow)
         self.grp_pop = QFrame(None, Qt.Popup)
         self.grp_pop.setProperty("popup", True)
@@ -166,17 +170,17 @@ class Page(QWidget):
         split = QSplitter(Qt.Horizontal)
         split.setChildrenCollapsible(False)
         outer.addWidget(split, 1)
-        self.list_card = ModuleCard("Flagged serials")
+        self.list_card = ModuleCard("Flagged serials", on_export=self.export_list_view)
         self.find = QLineEdit()
         self.find.setPlaceholderText("Search serial or part")
         self.find.setFixedWidth(240)
         self.find.textChanged.connect(lambda _t: self.refresh_list_only())
         self.list_card.add_extra(self.find)
-        self.list_card.add_extra(IconButton("download", "Export to Excel", self.export_flags, text="  Export"))
         self.table = DataTable()
         self.table.serial_col = SERIAL_COL
         self.table.stripes = True
         self.table.dot_col0 = True
+        self.table.fit_width = True          # 2.7 (C1): every column in the card
         self.table.on_row_click = lambda ri, row: row[SERIAL_COL] and self.load_serial(row[SERIAL_COL])
         self.list_card.content_lay.addWidget(self.table, 1)
         split.addWidget(self.list_card)
@@ -562,10 +566,46 @@ class Page(QWidget):
             return
         try:
             export_flags_to_excel(path, rows)
+            # 2.7 (C1): then the list and the part groups as the page shows them
+            extra = [(n, sp) for n, sp in (("FLAGGED AS SHOWN", self.list_spec()),
+                                           ("BY PART GROUP", self.groups_spec())) if sp]
+            if extra:
+                export_tables(path, extra, append=True)
         except Exception as e:
             QMessageBox.critical(self, "Export", "Could not write the file:\n\n%s" % e)
             return
         ctx.status("%d record(s) exported to %s" % (len(rows), os.path.basename(path)))
+
+    # ---- 2.7 (C1): as shown ----
+    def _note(self):
+        f = self.bar.filters()
+        return "%s  |  search: %s" % (self.bar.time_label(f), self.find.text().strip() or "-")
+
+    def list_spec(self):
+        if not self.table.rows:
+            return None
+        sp = table_spec(self.table, "MRB / SCRAP / TECO - FLAGGED SERIALS (%s)"
+                        % self.list_card.sub_lbl.text(), self._note())
+        sp["numeric"] = [len(LIST_COLS) - 1]
+        return sp
+
+    def groups_spec(self):
+        if not self.grp_rows:
+            return None
+        cols = ["PART GROUP"] + [t for _k, t in GROUP_COLS]
+        # the part groups do not follow the search box: only the time frame
+        return dict(title="MRB / SCRAP / TECO - BY PART GROUP",
+                    note=self.bar.time_label(self.bar.filters()), footer="",
+                    columns=cols, widths=[160] + [80] * len(GROUP_COLS),
+                    rows=[list(r) for r in self.grp_rows],
+                    row_bg=["a" if i % 2 == 0 else "b" for i in range(len(self.grp_rows))],
+                    row_bold=[], groups=[], merge_cols=[], cell_span={}, cell_bg={}, plain=set(),
+                    numeric=list(range(1, len(cols))))
+
+    def export_list_view(self):
+        export_view_dialog(self, "MRB_SCRAP_TECO_list",
+                           lambda: [("FLAGGED AS SHOWN", self.list_spec()),
+                                    ("BY PART GROUP", self.groups_spec())])
 
     # =================================================================
     #  FILTER SOURCES / REFRESH

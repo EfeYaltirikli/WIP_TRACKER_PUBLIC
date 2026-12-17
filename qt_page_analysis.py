@@ -24,7 +24,10 @@ from wip_core import (ALL, APP_TITLE, UNKNOWN, enrich, export_to_excel,
                       week_offset, allowed_part_keys, time_mode_to_date_range)
 from qt_widgets import (ctx, ModuleCard, DataTable, FilterBar, Toggle, Seg, label, button, hbox,
                         MultiSelect, ZoomControl, MetricBox, autofit_columns, ModuleGrid,
-                        page_layout, page_head, export_button, FlowLayout, note_ink)
+                        page_layout, page_head, export_button, FlowLayout, note_ink,
+                        table_spec, export_tables, export_view_dialog, plain_text,
+                        Inspector, AreaChart, weekly_series, with_inspector, fmt_num)
+from PySide6.QtWidgets import QFrame, QHBoxLayout
 
 BASE_COLUMNS = [
     ("SERIAL NO", 110), ("REJECT OP", 85), ("REJECT OP DESCRIPTION", 205),
@@ -155,12 +158,40 @@ class Page(QWidget):
         self.timer.timeout.connect(self.refresh)
 
         outer = page_layout(self)
-        page_head(outer, "RW Analysis", "Rework records and per-serial history",
-                  export_button(self.do_export))
+        # 2.7 (C1): the modules are a switch group in the title row, beside
+        # the full Excel report; every module card exports what it shows
+        self.t_raw = Toggle("Per raw data", checked=True, slot=self.rebuild_panels)
+        self.t_serial = Toggle("Per serial", slot=self.rebuild_panels)
+        self.t_all = Toggle("All parts report", slot=self.rebuild_panels)
+        mods = QFrame()
+        mods.setProperty("segbox", True)
+        ml = QHBoxLayout(mods)
+        ml.setContentsMargins(3, 3, 3, 3)
+        ml.setSpacing(2)
+        for t in (self.t_raw, self.t_serial, self.t_all):
+            ml.addWidget(t)
+        exp = export_button(self.do_export)
+        exp.setToolTip("Full report: summary, raw data, per serial and every module as shown")
+        # 2.7 (C1): the detail panel at the right - the entry clicked, its
+        # operation's last 12 weeks (display only, nothing is calculated anew)
+        self.insp = Inspector("Click an entry in Per raw data to see it here.")
+        self.insp_chart = AreaChart(190)
+        self.insp_chart_lbl = self.insp.section("")
+        self.insp.extra.addWidget(self.insp_chart_lbl)
+        self.insp.extra.addWidget(self.insp_chart)
+        self.insp_wf = button("Open in Waterfall", slot=self.open_in_waterfall)
+        self.insp_wf.setToolTip("The serial's part on the Waterfall page, the serial picked")
+        self.insp_wf.hide()
+        self.insp.foot.addWidget(self.insp_wf, 1)
+        self.insp_rec = None
+        self.row_recs, self.row_box = {}, {}
+        page_head(outer, "RW Analysis", "Rework records and per-serial history", mods,
+                  self.insp.make_toggle(), exp)
 
         self.bar = FilterBar(week_start_fn=lambda: ctx.db.week_start("analysis"),
                              part_multi=True, with_machines=True,
-                             machine_scope_fn=self.machine_scope, wip_label="By WIP part")
+                             machine_scope_fn=self.machine_scope, wip_label="By WIP part",
+                             options_fold=True)
         self.bar.remember("analysis")          # 2.1.1: last filters per account
         self.bar.changed.connect(self.schedule)
         self.bar.eng_grp_changed.connect(self.cascade)
@@ -170,6 +201,9 @@ class Page(QWidget):
         self.m_parts = MetricBox("PART COUNT")
         self.m_hours = MetricBox("TOTAL RW HOUR")
         self.m_fty = MetricBox("FTY")
+        # 2.7 (C1): hours per reworked part - RW HOUR / PART COUNT as shown
+        self.m_per = MetricBox("PER REWORKED PART")
+        self.m_per.setToolTip("Total RW hour divided by the part count above")
         self.removed_btn = button("", slot=self.show_removed)
         self.removed_btn.setProperty("flat", True)
         self.removed_btn.hide()
@@ -177,25 +211,19 @@ class Page(QWidget):
         # wraps on a narrow window instead of pushing the page sideways
         trow_w = QWidget()
         trow = FlowLayout(trow_w, 8)
-        # v69 (RW D1): the totals as boxes in front of the MODULES switches
-        for m in (self.m_parts, self.m_hours, self.m_fty):
-            m.setMinimumWidth(130)
+        # 2.7 (C1): the totals as the page's summary numbers
+        for m in (self.m_parts, self.m_hours, self.m_fty, self.m_per):
+            m.setMinimumWidth(110)
             trow.addWidget(m)
-        trow.addWidget(label("MODULES", section=True))
-        self.t_raw = Toggle("Per raw data", checked=True, slot=self.rebuild_panels)
-        self.t_serial = Toggle("Per serial", slot=self.rebuild_panels)
-        self.t_all = Toggle("All parts report", slot=self.rebuild_panels)
-        for t in (self.t_raw, self.t_serial, self.t_all):
-            trow.addWidget(t)
         trow.addWidget(self.removed_btn)
         self.zoom = ZoomControl(lambda: [self.raw_table, self.serial_table, self.all_table])
         trow.addWidget(self.zoom)
         outer.addWidget(trow_w)
 
         self.grid = ModuleGrid()
-        outer.addWidget(self.grid)
+        outer.addWidget(with_inspector(self.grid, self.insp))
         # PER RAW DATA
-        self.raw = ModuleCard("Per raw data", "one box per serial number", on_export=self.do_export)
+        self.raw = ModuleCard("Per raw data", "one box per serial number", on_export=self.export_raw_view)
         self.group_lbl = label("grouped by SERIAL NO", obj="CardTitle")
         self.group_lbl.hide()
         self.colf_lbl = label("", wrap=True)
@@ -230,7 +258,7 @@ class Page(QWidget):
         self.raw.content_lay.addWidget(self.grand_lbl)
         self.box_rows = {}
         # PER SERIAL
-        self.ser = ModuleCard("Per serial", "full history")
+        self.ser = ModuleCard("Per serial", "full history", on_export=self.export_serial_view)
         self.serial_cb = QComboBox()
         self.serial_cb.setEditable(True)
         self.serial_cb.setMinimumWidth(200)
@@ -244,7 +272,8 @@ class Page(QWidget):
         self.ser.content_lay.addWidget(self.serial_table, 1)
         # ALL PARTS
         self.allp = ModuleCard("All parts report",
-                               "every part in this time frame, filters above not applied")
+                               "every part in this time frame, filters above not applied",
+                               on_export=self.export_all_view)
         self.all_table = DataTable()
         self.all_table.fit_rows(16)
         self.allp.content_lay.addWidget(self.all_table, 1)
@@ -465,6 +494,9 @@ class Page(QWidget):
         return (key not in self.closed) if self.open_all else (key in self.opened)
 
     def cell_click(self, r, c):
+        rec = self.row_recs.get(r)
+        if rec is not None and c != 0:
+            self.inspect(rec, box=self.row_box.get(r))
         key = self.box_rows.get(r)
         if key is None:
             return
@@ -553,8 +585,9 @@ class Page(QWidget):
         if ctx.db.counts()["rw"] == 0:
             for t in (self.raw_table, self.serial_table, self.all_table):
                 t.clear()
-            for m in (self.m_parts, self.m_hours, self.m_fty):
+            for m in (self.m_parts, self.m_hours, self.m_fty, self.m_per):
                 m.set("0")
+            self.inspect_none(None)
             ctx.status("No RW data loaded yet - go to DATA & SETTINGS.")
             return
         f = self.current_filters()
@@ -564,6 +597,9 @@ class Page(QWidget):
         self.m_parts.set(res["part_count"])
         self.m_hours.set(fmt_hour(res["rw_hour"]))
         self.m_fty.set(("%.1f%%" % res["fty"]) if res["fty"] is not None else "-")
+        self.m_per.set(("%s h" % fmt_num(res["rw_hour"] / res["part_count"]))
+                       if res["part_count"] else "-")
+        self.inspect_refresh(res)
         self.raw.set_sub("%s parts · %s h · FTY %s" % (res["part_count"], fmt_hour(res["rw_hour"]),
                                                       self.m_fty.val.text()))
         if self.t_all.isChecked() or self.allp.detached:
@@ -643,6 +679,8 @@ class Page(QWidget):
                  if ctx.username() else {})
         rows, bgs, bolds, groups, spans, fgs, tips = [], [], [], [], {}, {}, {}
         self.box_rows = {}
+        self.row_recs = {}
+        self.row_box = {}
         n_ser, n_ent, hours = set(), 0, 0.0
         for gi, (key, recs) in enumerate(self.regroup(res)):
             key = str(key)
@@ -658,8 +696,10 @@ class Page(QWidget):
             for x in shown:
                 rk = x.get("serial_key") or norm_text(x["serial_no"])
                 row = [""] + raw_row(x, show_part_first)
+                self.row_recs[len(rows)] = x
                 if not open_:
                     row[hidx] = "%s h" % fmt_hour(tot_h)
+                    self.row_box[len(rows)] = (key, len(recs), tot_h)
                 rows.append(row)
                 k2 = flags.get(rk)
                 bgs.append(k2 or notes.get(rk) or ("a" if gi % 2 == 0 else "b"))
@@ -717,12 +757,8 @@ class Page(QWidget):
                                " &nbsp;&nbsp; RW hour <b>%s</b>"
                                % (ctx.TH["muted"], flt, len(n_ser), n_ent, fmt_hour(hours)))
 
-    def refresh_all_parts(self, f):
-        try:
-            rows = totals_by_part(ctx.db, f)
-        except Exception:
-            self.all_table.clear()
-            return
+    def all_parts_data(self, f):
+        rows = totals_by_part(ctx.db, f)
         data = [[r["engineer"] or UNKNOWN, r["part_group"] or UNKNOWN, r["part_no"],
                  str(r["parts"]), fmt_hour(r["hour"]), str(r["entries"])] for r in rows]
         if data:
@@ -733,8 +769,88 @@ class Page(QWidget):
         if data:
             bgs.append("sub")
             bolds.append(True)
+        return data, bgs, bolds
+
+    def refresh_all_parts(self, f):
+        try:
+            data, bgs, bolds = self.all_parts_data(f)
+        except Exception:
+            self.all_table.clear()
+            return
         self.all_table.set_data(autofit_columns(ALLPARTS_COLS, data), data, bgs, bolds, frozen=3,
                                 align=["w", "w", "w", "e", "e", "e"])
+
+    # ---- 2.7: Excel, as shown ----
+    def _filters_note(self):
+        res = self.current.get("result")
+        if not res:
+            return ""
+        f = res["filters"]
+        who = part_tag(f["part_no"]) if f["part_no"] != ALL else (
+            f["part_group"] if f["part_group"] != ALL else f["engineer"])
+        bits = ["All parts" if who == ALL else "%s" % who, f.get("time_label") or "all time"]
+        if f.get("wip_only"):
+            bits.append("by WIP part")
+        if self.col_filters:
+            bits.append("column filters: " + ", ".join("%s (%d)" % (a, len(v)) for a, v in sorted(self.col_filters.items())))
+        return "  |  ".join(bits)
+
+    def _tag(self):
+        res = self.current.get("result")
+        if not res:
+            return "ALL"
+        f = res["filters"]
+        return str(part_tag(f["part_no"]) if f["part_no"] != ALL else (
+            f["part_group"] if f["part_group"] != ALL else f["engineer"]))
+
+    def raw_spec(self):
+        if not self.raw_table.rows:
+            return None
+        return table_spec(self.raw_table, "RW ANALYSIS - PER RAW DATA (grouped by %s)" % self.group_by,
+                          self._filters_note(), plain_text(self.grand_lbl.text()))
+
+    def serial_spec(self):
+        sr = self.current.get("serial")
+        if not sr:
+            return None
+        return table_spec(self.serial_table, "RW ANALYSIS - PER SERIAL %s" % sr[0], self.ser.sub_lbl.text())
+
+    def all_spec(self):
+        res = self.current.get("result")
+        if not res:
+            return None
+        f = res["filters"]
+        if self.all_table.rows and (self.t_all.isChecked() or self.allp.detached):
+            return table_spec(self.all_table, "RW ANALYSIS - ALL PARTS REPORT",
+                              "every part in this time frame (%s)" % (f.get("time_label") or "all time"))
+        data, bgs, bolds = self.all_parts_data(f)
+        if not data:
+            return None
+        cols = autofit_columns(ALLPARTS_COLS, data)
+        return dict(title="RW ANALYSIS - ALL PARTS REPORT",
+                    note="every part in this time frame (%s)" % (f.get("time_label") or "all time"),
+                    footer="", columns=[c[0] for c in cols], widths=[c[1] for c in cols], rows=data,
+                    row_bg=bgs, row_bold=bolds, groups=[], merge_cols=[], cell_span={}, cell_bg={},
+                    plain=set())
+
+    def export_raw_view(self):
+        if not self.current.get("result"):
+            QMessageBox.warning(self, "Nothing to export", "Run an analysis first.")
+            return
+        export_view_dialog(self, "RW_Raw_%s" % self._tag(), lambda: [("PER RAW DATA", self.raw_spec())])
+
+    def export_serial_view(self):
+        sr = self.current.get("serial")
+        if not sr:
+            QMessageBox.warning(self, "Nothing to export", "Pick a serial first.")
+            return
+        export_view_dialog(self, "RW_Serial_%s" % sr[0], lambda: [("PER SERIAL", self.serial_spec())])
+
+    def export_all_view(self):
+        if not self.current.get("result"):
+            QMessageBox.warning(self, "Nothing to export", "Run an analysis first.")
+            return
+        export_view_dialog(self, "RW_All_parts", lambda: [("ALL PARTS REPORT", self.all_spec())])
 
     def show_removed(self):
         rows = ctx.db.discarded_rows()
@@ -772,13 +888,104 @@ class Page(QWidget):
                     ctx.busy(False)
             export_to_excel(res, p, serial_recs=(sr[1] if sr else None),
                             serial_no=(sr[0] if sr else None))
+            # 2.7: every module as it is shown, after the report's own sheets
+            extra = []
+            if self.t_raw.isChecked() or self.raw.detached:
+                extra.append(("RAW AS SHOWN", self.raw_spec()))
+            extra.append(("ALL PARTS REPORT", self.all_spec()))
+            extra = [x for x in extra if x[1] and x[1].get("rows")]
+            if extra:
+                export_tables(p, extra, append=True)
         except Exception as e:
             QMessageBox.critical(self, "Export failed", "%s\n\n%s" % (e, traceback.format_exc()))
             return
         ctx.status("Exported: " + p)
 
+    # ---------------------------------------------------------------
+    # 2.7 (C1): the detail panel
+    def inspect_refresh(self, res):
+        rec = self.insp_rec
+        if rec is not None:
+            same = [x for x in res["records"] if x is rec or (
+                x.get("serial_key") == rec.get("serial_key") and x.get("reject_op") == rec.get("reject_op")
+                and x.get("rw_date") == rec.get("rw_date") and x.get("rw_hour") == rec.get("rw_hour"))]
+            if same:
+                self.inspect(same[0], res)
+                return
+        self.inspect_none(res)
+
+    def shown_records(self, res):
+        """The entries the Per raw data table shows (column filters applied)."""
+        if not self.col_filters:
+            return res["records"]
+        return [x for _k, recs in self.regroup(res) for x in recs]
+
+    def _end_week(self, res):
+        ks = []
+        for x in res["records"]:
+            try:
+                ks.append((int(x.get("iso_year")), int(x.get("iso_week"))))
+            except (TypeError, ValueError):
+                pass
+        return max(ks) if ks else None
+
+    def inspect_none(self, res):
+        """Nothing picked: every entry the filters pass, week by week."""
+        self.insp_rec = None
+        self.insp_wf.hide()
+        if not res or not res["records"]:
+            self.insp.show_empty("REWORK", "No entries")
+            self.insp_chart.set_series([])
+            self.insp_chart_lbl.setText("")
+            return
+        recs = self.shown_records(res)
+        if not recs:
+            self.insp.show_empty("REWORK", "No entries")
+            self.insp_chart.set_series([])
+            self.insp_chart_lbl.setText("")
+            return
+        hrs = sum(x["rw_hour"] for x in recs)
+        self.insp.set_rows("ALL ENTRIES SHOWN", "%s h rework" % fmt_hour(hrs), [
+            ("Entries", len(recs)),
+            ("Parts", len({x.get("part_no") for x in recs}) if self.col_filters else res["part_count"]),
+            ("Serials", len({x.get("serial_key") or norm_text(x["serial_no"]) for x in recs})),
+            ("Time frame", self.bar.time_label(self.bar.filters())),
+        ])
+        self.insp_chart_lbl.setText("RW HOURS · 12 WEEKS")
+        self.insp_chart.set_series(weekly_series(recs, 12, end=self._end_week(res)))
+
+    def inspect(self, rec, res=None, box=None):
+        res = res or self.current.get("result")
+        self.insp_rec = rec
+        op = str(rec.get("reject_op") or "")
+        cop = str(rec.get("cause_op") or "")
+        cdesc = str(rec.get("cause_op_desc") or "")
+        self.insp.set_rows("SELECTED ENTRY",
+                           "op %s · %s" % (op, rec.get("reject_op_desc") or ""), [
+            ("Serial", rec.get("serial_no") or ""),
+            ("Part", rec.get("part_no") or ""),
+            ("Caused at", ("op %s · %s" % (cop, cdesc)) if cop else UNKNOWN),
+            ("Work centre", " · ".join(str(v) for v in (rec.get("wc_code"), rec.get("wc_name")) if v)),
+            ("RW hours", fmt_hour(rec.get("rw_hour") or 0)),
+            ("RW date", rec.get("rw_date") or ""),
+            ("RW employee", rec.get("emp_name") or UNKNOWN),
+            ("Cause machine", rec.get("cause_machine") or UNKNOWN),
+        ] + ([("Box total (closed)", "%s h · %d entries" % (fmt_hour(box[2]), box[1]))]
+             if box and box[1] > 1 else []))
+        recs = [x for x in (self.shown_records(res) if res else []) if str(x.get("reject_op") or "") == op]
+        self.insp_chart_lbl.setText("THIS OPERATION · 12 WEEKS · ALL ENTRIES SHOWN")
+        self.insp_chart.set_series(weekly_series(recs, 12, end=self._end_week(res) if res else None),
+                                   color="#FF453A")
+        self.insp_wf.setVisible("waterfall_show_serial" in ctx.hooks)
+
+    def open_in_waterfall(self):
+        rec = self.insp_rec
+        if rec is not None and "waterfall_show_serial" in ctx.hooks:
+            ctx.hooks["waterfall_show_serial"](rec.get("serial_no"), rec.get("part_no"))
+
     def refresh_theme(self):
-        for m in (self.m_parts, self.m_hours, self.m_fty):
+        self.insp.paint()
+        for m in (self.m_parts, self.m_hours, self.m_fty, self.m_per):
             m.paint()
         self.paint_col_filters()
         # v71: the table's text colours belong to the theme - rebuild it

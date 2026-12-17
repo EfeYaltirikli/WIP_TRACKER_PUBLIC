@@ -13,11 +13,12 @@
 
 import datetime
 import math
+import re
 
 from PySide6.QtCore import (Qt, Signal, QAbstractTableModel, QModelIndex, QRect, QRectF,
                             QSize, QPoint, QPointF, QTimer, QEvent, QEventLoop, QLocale)
 from PySide6.QtGui import (QColor, QPainter, QPen, QFont, QBrush, QPolygonF, QFontMetrics,
-                           QPainterPath)
+                           QPainterPath, QLinearGradient)
 from PySide6.QtWidgets import (QToolTip, QSplitter, QWidget, QFrame, QLabel, QPushButton,
                                QHBoxLayout, QVBoxLayout, QLayout, QSizePolicy, QComboBox, QSpinBox,
                                QLineEdit, QDialog, QListWidget, QListWidgetItem, QPlainTextEdit,
@@ -781,6 +782,9 @@ def draw_icon(p, name, cx, cy, col, w=1.7):
     elif name == "download":
         L([cx, cy - 6, cx, cy + 3]); L([cx - 3.5, cy - 0.5, cx, cy + 3, cx + 3.5, cy - 0.5])
         L([cx - 6, cy + 6, cx + 6, cy + 6])
+    elif name == "panel":          # a window with its right side panel
+        p.drawRoundedRect(QRectF(cx - 9, cy - 7, 18, 14), 2, 2)
+        L([cx + 3, cy - 7, cx + 3, cy + 7])
     elif name == "window":
         for dx in (-4, 4):
             for dy in (-4, 4):
@@ -872,14 +876,27 @@ class IconButton(QPushButton):
 
 
 class NavRail(QWidget):
-    """The page menu: one entry per page, the open one lit, SETTINGS at the
-    bottom.  Clicking an entry emits `picked(index)`."""
+    """The page menu (2.7, design C1): a sidebar with section headings, an
+    icon and the page's short name on one line, the open page lit; SETTINGS
+    at the bottom.  Clicking an entry emits `picked(index)`."""
     picked = Signal(int)
-    W = 80
+    W = 172
+    ROW = 34
+    SECTIONS = (("Analysis", ("rw", "cause", "wf", "lt")),
+                ("Shop floor", ("mrb", "bn", "b1000", "fc")),
+                ("Workspace", ("acc",)))
+    LABELS = {"cause": "Cause Op"}
+
+    W_COMPACT = 64
 
     def __init__(self, items, bottom):
         super().__init__()
-        self.setFixedWidth(self.W)
+        # 2.7: the window may always go as narrow as the COMPACT rail
+        # allows - a jump to a narrow size (snap / restore) is not held
+        # at the wide rail's minimum before the rail can fold
+        self.setMinimumWidth(self.W_COMPACT)
+        self.setMaximumWidth(self.W)
+        self.compact = False
         self.items = list(items)          # [(key, label, page_index)]
         self.bottom = list(bottom)
         self.current = -1
@@ -887,17 +904,63 @@ class NavRail(QWidget):
         self.hover = None
         self.setCursor(Qt.PointingHandCursor)
 
-    def _cells(self):
+    def set_compact(self, on):
+        """A narrow window: icons only (the name is the tooltip), so the
+        page keeps the room it had before the sidebar grew."""
+        on = bool(on)
+        if on == self.compact:
+            return
+        self.compact = on
+        self.setMaximumWidth(self.W_COMPACT if on else self.W)
+        self.updateGeometry()
+        self.update()
+
+    def sizeHint(self):
+        return QSize(self.W_COMPACT if self.compact else self.W, super().sizeHint().height())
+
+    def _rect(self, y):
+        w = self.width()
+        return QRect(8, y, w - 16, self.ROW - 2) if self.compact else QRect(10, y, w - 20, self.ROW - 2)
+
+    def event(self, ev):
+        if ev.type() == QEvent.ToolTip and self.compact:
+            for r, (key, lab, idx) in self._cells():
+                if r.contains(ev.pos()):
+                    QToolTip.showText(ev.globalPos(), self.LABELS.get(key, lab), self)
+                    return True
+            QToolTip.hideText()
+            return True
+        return super().event(ev)
+
+    def _layout(self):
+        """[(kind, rect, item)] - kind 'sec' (a heading) or 'it' (a page)."""
         out = []
-        y = 10
-        for it in self.items:
-            out.append((QRect(6, y, self.W - 12, 58), it))
-            y += 62
-        y = self.height() - 10 - 58
+        y = 12
+        placed = set()
+        by_key = {it[0]: it for it in self.items}
+        for title, keys in self.SECTIONS:
+            its = [by_key[k] for k in keys if k in by_key]
+            if not its:
+                continue
+            out.append(("sec", QRect(18, y, self.width() - 30, 22), (title, title, -1)))
+            y += 24
+            for it in its:
+                out.append(("it", self._rect(y), it))
+                placed.add(it[0])
+                y += self.ROW
+            y += 8
+        for it in self.items:              # a page no section names
+            if it[0] not in placed:
+                out.append(("it", self._rect(y), it))
+                y += self.ROW
+        y = self.height() - 12 - self.ROW
         for it in reversed(self.bottom):
-            out.append((QRect(6, y, self.W - 12, 58), it))
-            y -= 62
+            out.append(("it", self._rect(y), it))
+            y -= self.ROW
         return out
+
+    def _cells(self):
+        return [(r, it) for kind, r, it in self._layout() if kind == "it"]
 
     def set_current(self, idx):
         self.current = idx
@@ -927,23 +990,34 @@ class NavRail(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.fillRect(self.rect(), QColor(th["rail_bg"]))
-        f = QFont(qt_theme.FONT, 8)
-        for r, (key, lab, idx) in self._cells():
+        f = QFont(qt_theme.FONT, 10)
+        fs = QFont(qt_theme.FONT, 8)
+        fs.setBold(True)
+        for kind, r, (key, lab, idx) in self._layout():
+            if kind == "sec":
+                if self.compact:          # a thin line instead of the heading
+                    p.setPen(QPen(QColor(th["border"]), 1))
+                    p.drawLine(r.left() + 6, r.center().y(), self.width() - 18, r.center().y())
+                    continue
+                p.setFont(fs)
+                p.setPen(QColor(th.get("rail_sec", th["muted"])))
+                p.drawText(r, Qt.AlignLeft | Qt.AlignVCenter, lab)
+                continue
             on = idx == self.current
             fg = th["rail_active_fg"] if on else th["rail_fg"]
             if on or idx == self.hover:
                 p.setPen(Qt.NoPen)
                 p.setBrush(QColor(th["rail_active_bg"]))
                 p.drawRoundedRect(r, 8, 8)
-            if on:
-                p.setBrush(QColor(th["rail_active_fg"]))
-                p.drawRoundedRect(QRect(r.left(), r.top() + 8, 3, r.height() - 16), 1, 1)
-            draw_icon(p, key, r.center().x(), r.top() + 20, fg)
+            if self.compact:
+                draw_icon(p, key, r.center().x(), r.center().y(), th["accent"] if not on else fg)
+                continue
+            draw_icon(p, key, r.left() + 18, r.center().y(), th["accent"] if not on else fg)
             f.setBold(on)
             p.setFont(f)
             p.setPen(QColor(fg))
-            p.drawText(QRect(r.left(), r.top() + 34, r.width(), 20),
-                       Qt.AlignHCenter | Qt.AlignVCenter, lab)
+            p.drawText(QRect(r.left() + 36, r.top(), r.width() - 40, r.height()),
+                       Qt.AlignLeft | Qt.AlignVCenter, self.LABELS.get(key, lab))
         p.end()
 
 
@@ -1251,8 +1325,10 @@ class FilterBar(QWidget):
                  with_flags=True, with_serial=True, with_wait_days=False,
                  wait_days_default=10, wait_days_drop=False, with_machines=False,
                  machine_scope_fn=None, with_time=True, wip_label=None,
-                 wip_default=False, flag_kinds=FLAG_KINDS, with_from_op=False):
+                 wip_default=False, flag_kinds=FLAG_KINDS, with_from_op=False,
+                 options_fold=False):
         super().__init__()
+        self.options_fold = options_fold
         self.wip_default = wip_default
         self.week_start_fn = week_start_fn
         self.part_multi = part_multi
@@ -1431,12 +1507,25 @@ class FilterBar(QWidget):
                        label("show"), self.mach_limit,
                        label("most recent parts"), None)
             self._panel("mach", "Machines", box)
+        # 2.7 (C1): the page's own options fold away behind one chip
+        # ("Options · n on"); the main filters above stay in sight
+        self.opt_chip, self.opt_row, self.opt_items = None, None, []
+        if options_fold:
+            self.opt_row = QFrame()
+            self.opt_row.setProperty("optrow", True)
+            self.opt_flow = FlowLayout(self.opt_row, 8)
+            self.opt_flow.setContentsMargins(10, 7, 10, 7)
+            self.opt_row.hide()
+            lay.addWidget(self.opt_row)
         # WIP
         self.wip = None
         if wip_label:
             self.wip = Toggle(wip_label, checked=wip_default, slot=self._emit)
             _toggle_text_fix(self.wip)
-            self.chip_flow.addWidget(self.wip)
+            if options_fold:
+                self.add_option(self.wip)
+            else:
+                self.chip_flow.addWidget(self.wip)
         # 2.1.1: FROM OP - only the parts at the chosen operation or past it
         self.with_from_op = with_from_op
         self._fromop_want = None
@@ -1448,12 +1537,51 @@ class FilterBar(QWidget):
         self.fromop.currentIndexChanged.connect(self._fromop_picked)
         if with_from_op:
             self.fromop_on.setToolTip("Show only the parts at this operation or further on")
-            self.chip_flow.addWidget(hbox(self.fromop_on, self.fromop, spacing=6))
+            fo = hbox(self.fromop_on, self.fromop, spacing=6)
+            if options_fold:
+                self.add_option(fo, self.fromop_on)
+            else:
+                self.chip_flow.addWidget(fo)
         self.reset_btn = button("Reset all", slot=self.reset_all)
         self.reset_btn.setProperty("flat", True)
         self.chip_flow.addWidget(self.reset_btn)
+        if options_fold:
+            self.opt_chip = Chip("Options")
+            self.opt_chip.setToolTip("This page's own options - click to show or hide them")
+            self.opt_chip.clicked.connect(self.toggle_options)
+            self.chip_flow.addWidget(self.opt_chip)
+            self.paint_options()
         self.sync_mode_ui(emit=False)
         self.paint_chips()
+
+    # ---- 2.7: the folding options row ----
+    def add_option(self, w, counts=None):
+        """Put a page option into the fold.  `counts`: the Toggle whose
+        state the chip counts (default: w itself, when it is a Toggle)."""
+        if self.opt_row is None:
+            self.chip_flow.addWidget(w)
+            return w
+        self.opt_flow.addWidget(w)
+        t = counts if counts is not None else w
+        if isinstance(t, QPushButton) and t.isCheckable():
+            self.opt_items.append(t)
+            t.toggled.connect(lambda _v: self.paint_options())
+        self.paint_options()
+        return w
+
+    def toggle_options(self):
+        if self.opt_row is None:
+            return
+        self.opt_row.setVisible(self.opt_row.isHidden())
+        self.paint_options()
+        relayout_up(self)
+
+    def paint_options(self):
+        if self.opt_chip is None:
+            return
+        n = sum(1 for t in self.opt_items if t.isChecked())
+        open_ = not self.opt_row.isHidden()
+        self.opt_chip.set_state("Options", "%d on" % n, False, open_)
 
     # ---- drawer ----
     def _panel(self, key, title, widget, extra=None):
@@ -2192,6 +2320,9 @@ class TableModel(QAbstractTableModel):
                 return _brush(col)
             rb = o.row_bg[r] if r < len(o.row_bg) else None
             fc = o.serial_col if o.serial_col >= 0 else 0
+            if o.dot_col0 and c == 0 and rb in qt_theme.FLAG_COLORS:
+                # 2.7: the type's dot (and name) in the type's colour
+                return _brush(ctx.flag_text(rb))
             if o.stripes and rb in qt_theme.FLAG_COLORS:
                 # flag rows (new design): a coloured stripe and the serial's
                 # text in the flag colour, not a painted row
@@ -2727,31 +2858,41 @@ class DataTable(QWidget):
             for r, row in enumerate(sample):
                 if c < len(row) and row[c] not in (None, "") and (r, c) not in self._spans_now:
                     cw = max(cw, fm.horizontalAdvance(str(row[c])))
-            nat.append(max(hw, cw + 26, 24))
+            nat.append(max(hw, cw + 26 + (18 if c == 0 and getattr(self, "dot_col0", False) else 0), 24))
         avail -= 2 + self.view.verticalScrollBar().sizeHint().width()
         widths = list(nat)
         if sum(nat) > avail:
             # short columns (codes, dates, hours) keep their width; the long
             # text columns give up what is needed, in proportion
-            longc = [c for c, w in enumerate(nat) if w > 150]
+            dot = 18 if getattr(self, "dot_col0", False) else 0
+            longc = [c for c, w in enumerate(nat) if w - (dot if c == 0 else 0) > 150]
             fixed = sum(w for c, w in enumerate(nat) if c not in longc)
-            room = max(len(longc) * 50, avail - fixed)
-            ltot = float(sum(nat[c] for c in longc)) or 1.0
-            for c in longc:
-                widths[c] = max(50, int(nat[c] / ltot * room))
+            room = avail - fixed
+            if room < len(longc) * 110:
+                # it scrolls sideways anyway: then the long columns keep
+                # their text (to 420 px) instead of being cut AND scrolled
+                for c in longc:
+                    widths[c] = min(nat[c], 420)
+            else:
+                ltot = float(sum(nat[c] for c in longc)) or 1.0
+                for c in longc:
+                    # a fairly short text (a type name) stays whole
+                    widths[c] = max(min(nat[c], 170), int(nat[c] / ltot * room))
         else:
             extra = avail - sum(nat)
             tot = float(sum(nat))
             widths = [int(w + extra * w / tot) for w in nat]
-        if sum(widths) > avail:
-            k = avail / float(sum(widths))
-            widths = [max(22, int(w * k)) for w in widths]
+        # 2.7: too narrow even then - the short columns (op numbers, hours)
+        # keep their width and the table scrolls sideways inside its card,
+        # instead of every column being cut down to "1..."
+        squeeze = sum(widths) > avail
         for c, w in enumerate(widths):
             self.view.setColumnWidth(c, w)
         hh = self.view.horizontalHeader()
         hh.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap)
         hh.setFixedHeight(int(62 * self.zoom))
-        self.view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.view.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded if squeeze
+                                               else Qt.ScrollBarAlwaysOff)
 
     def clear(self):
         self.set_data([], [])
@@ -3039,8 +3180,12 @@ class ScrollPage(QScrollArea):
         try:
             vw = self.viewport().width() - self.lay.contentsMargins().left() \
                 - self.lay.contentsMargins().right()
+            # 2.7 (C1): the detail panel gives its room back on a narrow window
+            for ins in self.inner.findChildren(Inspector):
+                ins.fit_view(vw)
             for g in self.inner.findChildren(ModuleGrid):
-                g.fit_widths(vw)
+                g.fit_widths(vw - sum(i.W + 14 for i in self.inner.findChildren(Inspector)
+                                      if not i.isHidden()))
             for t in self.inner.findChildren(DataTable):
                 if t.fit_max and t.isVisible():
                     t._fit()
@@ -3213,8 +3358,16 @@ def page_head(lay, title, sub, *actions):
     head = QHBoxLayout()
     tl = QVBoxLayout()
     tl.setSpacing(2)
-    tl.addWidget(label(title, obj="PageTitle"))
-    # v73: no description under the page name - the room goes to the tables
+    # 2.7 (C1): the page's one-line description beside its name, muted
+    subl = label(sub or "", obj="PageSubInline")
+    # it gives way first on a narrow window (never pushes the page sideways)
+    subl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+    subl.setMinimumWidth(0)
+    subl.setToolTip(sub or "")
+    tw = hbox(label(title, obj="PageTitle"), subl, spacing=12)
+    tw.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+    tw.setMinimumWidth(QFontMetrics(QFont(qt_theme.FONT, 17, QFont.Bold)).horizontalAdvance(title) + 16)
+    tl.addWidget(tw)
     head.addLayout(tl)
     head.addStretch(1)
     for a in actions:
@@ -3574,16 +3727,18 @@ class StatBox(QFrame):
 
 
 class MetricBox(QFrame):
-    """A number in a box (PART COUNT, TOTAL RW HOUR...)."""
+    """A number in the page's summary row (PART COUNT, TOTAL RW HOUR...).
+    2.7 (C1): no box - a small muted title over a big number."""
 
     def __init__(self, title, color_key=None):
         super().__init__()
-        self.setProperty("card", True)
+        self.setProperty("summary", True)
         self.color_key = color_key
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(14, 8, 14, 8)
+        lay.setContentsMargins(0, 0, 22, 0)
         lay.setSpacing(0)
-        lay.addWidget(label(title, section=True))
+        self.title_lbl = QLabel(title)
+        lay.addWidget(self.title_lbl)
         self.val = QLabel("0")
         lay.addWidget(self.val)
         self.paint()
@@ -3592,5 +3747,690 @@ class MetricBox(QFrame):
         self.val.setText(str(v))
 
     def paint(self):
-        col = ctx.TH.get(self.color_key) if self.color_key else ctx.TH["text"]
-        self.val.setStyleSheet("font-size: 18pt; font-weight: 700; color: %s;" % col)
+        col = ctx.TH.get(self.color_key, self.color_key) if self.color_key else ctx.TH["text"]
+        self.title_lbl.setStyleSheet("color: %s; font-size: 8.5pt; font-weight: 600; "
+                                     "letter-spacing: .5px;" % ctx.TH["muted"])
+        self.val.setStyleSheet("font-size: 20pt; font-weight: 600; color: %s;" % col)
+
+
+# =====================================================================
+#  2.7: EXPORT A TABLE AS IT IS SHOWN
+# =====================================================================
+# Any module's table goes to Excel the way the screen shows it: its
+# columns, its group boxes (merged cells), TOTAL rows bold and shaded,
+# flagged rows in their flag colour, heat-map cells in their colour.
+# Numbers stay numbers so the user can add them up in Excel.
+_NUM_HEAD = re.compile(r"HOUR|HOURS|PARTS|ENTRIES|COUNT|SERIALS|DAYS|WAIT|LEAD|AVG|SHARE|%|QTY|"
+                       r"TOTAL|PASSED|WAITING|FINISHED|NEED|LOAD|TIME|STD|ACTUAL|REMAINING", re.I)
+_NUM_TXT = re.compile(r"^-?\d+(?:[.,]\d+)?(?:\s?(?:h|d|%))?$")
+
+
+def table_spec(table, title="", note="", footer=""):
+    """What a DataTable shows, as a plain dict for write_table_sheet()."""
+    kw = getattr(table, "_last_kw", None) or {}
+    return dict(title=title, note=note, footer=footer,
+                columns=[str(c[0]) for c in (table.columns or [])],
+                widths=[c[1] for c in (table.columns or [])],
+                rows=[list(r) for r in (table.rows or [])],
+                row_bg=list(getattr(table, "row_bg", []) or []),
+                row_bold=list(getattr(table, "row_bold", []) or []),
+                groups=list(kw.get("groups") or []), merge_cols=list(kw.get("merge_cols") or []),
+                cell_span=dict(kw.get("cell_span") or {}),
+                cell_bg=dict(getattr(table, "cell_bg", {}) or {}),
+                plain=set(getattr(table, "plain_cells", set()) or set()))
+
+
+def _xl_value(v, numeric):
+    """(value, number format) - "12.5%" becomes 0.125 shown as a percent."""
+    if v is None:
+        return None, None
+    if isinstance(v, (int, float)):
+        return v, None
+    t = str(v).strip()
+    if not (numeric and t and _NUM_TXT.match(t)):
+        return str(v).rstrip(), None          # text: its indent kept
+    if numeric and t and _NUM_TXT.match(t) and not (len(t) > 1 and t[0] == "0" and t[1].isdigit()):
+        u = t.rstrip("hd% ").replace(",", ".")
+        try:
+            x = float(u)
+        except ValueError:
+            return t, None
+        if t.endswith("%"):
+            return round(x / 100.0, 8), "0.0%"
+        return (int(x) if x.is_integer() and "." not in u else x), None
+    return t, None
+
+
+def write_table_sheet(ws, spec):
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+    thin = Side(style="thin", color="C9D1DB")
+    box = Border(left=thin, right=thin, top=thin, bottom=thin)
+    keep = [i for i, c in enumerate(spec["columns"]) if c.strip()]   # the fold arrow is left out
+    pos = {ci: k + 1 for k, ci in enumerate(keep)}
+    r0 = 1
+    if spec.get("title"):
+        ws.cell(row=1, column=1, value=spec["title"]).font = Font(bold=True, size=14)
+        r0 = 2
+    if spec.get("note"):
+        ws.cell(row=r0, column=1, value=spec["note"]).font = Font(italic=True, color="5D6876")
+        r0 += 1
+    hr = r0 + 1 if r0 > 1 else 1
+    hfill = PatternFill("solid", fgColor="12324F")
+    for ci in keep:
+        c = ws.cell(row=hr, column=pos[ci], value=spec["columns"][ci].replace("\n", " "))
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = hfill
+        c.border = box
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    num_cols = set(spec.get("numeric") or ())
+    numeric = {ci: bool(_NUM_HEAD.search(spec["columns"][ci])) or ci in num_cols for ci in keep}
+    sub_fill = PatternFill("solid", fgColor="DCE6F2")
+    alt_fill = PatternFill("solid", fgColor="F4F6F9")
+    for ri, row in enumerate(spec["rows"]):
+        xr = hr + 1 + ri
+        bg = spec["row_bg"][ri] if ri < len(spec["row_bg"]) else None
+        bold = spec["row_bold"][ri] if ri < len(spec["row_bold"]) else False
+        fill, ink = None, None
+        if bg == "sub":
+            fill = sub_fill
+        elif bg == "b":
+            fill = alt_fill
+        elif bg in qt_theme.FLAG_COLORS:
+            # a soft tint of the flag colour with dark text, as on screen
+            fill = PatternFill("solid", fgColor=mix(qt_theme.FLAG_COLORS[bg], "#FFFFFF", 0.75).lstrip("#"))
+        elif isinstance(bg, str) and bg.startswith("#") and len(bg) == 7:
+            fill = PatternFill("solid", fgColor=mix(bg, "#FFFFFF", 0.7).lstrip("#"))
+        for ci in keep:
+            v = row[ci] if ci < len(row) else ""
+            val, fmt = _xl_value(v, numeric[ci] or bg == "sub")
+            if fmt is None and isinstance(val, float):
+                sv = str(v).strip().rstrip("hd% ")
+                if isinstance(v, (int, float)):
+                    fmt = spec.get("num_format")
+                elif "." in sv or "," in sv:
+                    fmt = "0." + "0" * len(re.split(r"[.,]", sv)[-1])   # 0.40 stays 0.40
+            c = ws.cell(row=xr, column=pos[ci], value=val)
+            if fmt:
+                c.number_format = fmt
+            c.border = box
+            cb = spec["cell_bg"].get((ri, ci))
+            if cb and (ri, ci) not in spec["plain"] and str(cb).startswith("#") and len(str(cb)) == 7:
+                c.fill = PatternFill("solid", fgColor=str(cb).lstrip("#"))
+                h = str(cb).lstrip("#")
+                lum = (0.299 * int(h[0:2], 16) + 0.587 * int(h[2:4], 16) + 0.114 * int(h[4:6], 16))
+                c.font = Font(bold=bold, color="FFFFFF" if lum < 150 else "1A1F26")
+            else:
+                if fill is not None:
+                    c.fill = fill
+                c.font = Font(bold=bold, color=ink) if ink else Font(bold=bold)
+            c.alignment = Alignment(vertical="center", horizontal="right" if isinstance(c.value, (int, float)) else "left")
+    # spans: a TOTAL label across several columns
+    for (ri, ci), n in spec["cell_span"].items():
+        cols = [pos[k] for k in range(ci, ci + n) if k in pos]
+        if len(cols) > 1 and ri < len(spec["rows"]):
+            ws.merge_cells(start_row=hr + 1 + ri, start_column=cols[0],
+                           end_row=hr + 1 + ri, end_column=cols[-1])
+    # group boxes: the merged columns (part / serial...) as one cell per box
+    for a, b in spec["groups"]:
+        if b <= a:
+            continue
+        for ci in spec["merge_cols"]:
+            if ci in pos and all(not spec["cell_span"].get((r, k)) for r in range(a, b + 1) for k in range(0, ci + 1)):
+                ws.merge_cells(start_row=hr + 1 + a, start_column=pos[ci],
+                               end_row=hr + 1 + b, end_column=pos[ci])
+                ws.cell(row=hr + 1 + a, column=pos[ci]).alignment = Alignment(vertical="center")
+    if spec.get("footer"):
+        fr = hr + len(spec["rows"]) + 2
+        ws.cell(row=fr, column=1, value=spec["footer"]).font = Font(bold=True)
+    for ci in keep:
+        w = spec["widths"][ci] if ci < len(spec["widths"]) else 90
+        ws.column_dimensions[get_column_letter(pos[ci])].width = max(8, min(60, (w or 90) / 7.0))
+    ws.freeze_panes = ws.cell(row=hr + 1, column=1)
+    if spec.get("chart") and spec["rows"]:
+        _add_chart(ws, spec, hr, pos)
+    if spec.get("fit_page"):
+        # printed / PDF: landscape, the whole width on one page
+        ws.page_setup.orientation = "landscape"
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 0
+
+
+def _add_chart(ws, spec, hr, pos):
+    """2.7 (C1): the module's chart as an Excel chart beside its numbers -
+    stacked columns in the screen's colours, the average as a dashed line.
+    spec["chart"] = {title, cats: column, series: [(column, "#RRGGBB")],
+                     line: (column, "#RRGGBB") or None, y_title, anchor}"""
+    from openpyxl.chart import BarChart, LineChart, Reference
+    from openpyxl.utils import get_column_letter
+    # several charts on one sheet: a list (each with its own anchor)
+    for ch in (spec["chart"] if isinstance(spec["chart"], list) else [spec["chart"]]):
+        _add_one_chart(ws, spec, hr, pos, ch, BarChart, LineChart, Reference, get_column_letter)
+
+
+def _add_one_chart(ws, spec, hr, pos, ch, BarChart, LineChart, Reference, get_column_letter):
+    n = min(ch.get("rows") or len(spec["rows"]), len(spec["rows"]))   # e.g. not the total line
+    bar = BarChart()
+    bar.type = "col"
+    bar.grouping = "stacked"
+    bar.overlap = 100
+    bar.gapWidth = 40
+    bar.title = ch.get("title")
+    bar.y_axis.title = ch.get("y_title")
+    bar.legend.position = ch.get("legend") or "t"
+    bar.legend.overlay = False          # beside the plot, never over the bars
+    # newer Excel hides the axes of a file-made chart unless told not to
+    bar.x_axis.delete = False
+    bar.y_axis.delete = False
+    bar.y_axis.number_format = ch.get("y_format") or "0.00"
+    cats = Reference(ws, min_col=pos[ch["cats"]], min_row=hr + 1, max_row=hr + n)
+    for ci, col in ch["series"]:
+        ref = Reference(ws, min_col=pos[ci], min_row=hr, max_row=hr + n)
+        bar.add_data(ref, titles_from_data=True)
+        sr = bar.series[-1]
+        if ch.get("names"):         # short legend names (the header is longer)
+            from openpyxl.chart.series import SeriesLabel
+            sr.tx = SeriesLabel(v=ch["names"][len(bar.series) - 1])
+        sr.graphicalProperties.solidFill = col.lstrip("#")
+        sr.graphicalProperties.line.noFill = True
+    bar.set_categories(cats)
+    if ch.get("line"):
+        ci, col = ch["line"]
+        ln = LineChart()
+        ln.add_data(Reference(ws, min_col=pos[ci], min_row=hr, max_row=hr + n), titles_from_data=True)
+        s = ln.series[0]
+        s.graphicalProperties.line.solidFill = col.lstrip("#")
+        s.graphicalProperties.line.dashStyle = "dash"
+        s.graphicalProperties.line.width = 19050
+        s.smooth = False
+        ln.y_axis.axId = bar.y_axis.axId      # the same scale as the columns
+        ln.y_axis.delete = True
+        bar += ln
+    bar.width = ch.get("width") or max(18, min(48, 0.5 * n + 10))
+    bar.height = ch.get("height") or 9
+    ws.add_chart(bar, ch.get("anchor") or "%s%d" % (get_column_letter(max(pos.values()) + 2), hr))
+
+
+def _sheet_name(name, taken):
+    base = re.sub(r"[\[\]:*?/\\]", " ", str(name)).strip()[:31] or "SHEET"
+    n, out = 2, base
+    while out in taken:
+        suf = " (%d)" % n
+        out = base[:31 - len(suf)] + suf
+        n += 1
+    return out
+
+
+def export_tables(path, sheets, append=False):
+    """sheets: [(sheet name, spec)].  append=True adds them to the workbook
+    already at `path` (the page's full report)."""
+    import openpyxl
+    if append:
+        wb = openpyxl.load_workbook(path)
+    else:
+        wb = openpyxl.Workbook()
+        wb.remove(wb.active)
+    for name, spec in sheets:
+        ws = wb.create_sheet(_sheet_name(name, wb.sheetnames))
+        write_table_sheet(ws, spec)
+    wb.save(path)
+
+
+def export_view_dialog(parent, default_name, sheets_fn):
+    """Ask where, then write the module(s) as shown.  sheets_fn() gives the
+    sheets (called after the dialog, so nothing is built for a cancel)."""
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+    p, _x = QFileDialog.getSaveFileName(parent, "Export to Excel",
+                                        re.sub(r"[^A-Za-z0-9_.-]+", "_", default_name)[:60] + ".xlsx",
+                                        "Excel (*.xlsx)")
+    if not p:
+        return None
+    try:
+        sheets = [s for s in sheets_fn() if s and s[1] and s[1].get("columns")]
+        if not sheets:
+            QMessageBox.warning(parent, "Nothing to export", "This module shows nothing yet.")
+            return None
+        export_tables(p, sheets)
+    except Exception as e:
+        import traceback
+        QMessageBox.critical(parent, "Export failed", "%s\n\n%s" % (e, traceback.format_exc()))
+        return None
+    ctx.status("Exported: " + p)
+    return p
+
+
+def plain_text(html):
+    """A label's rich text as plain text (for an Excel note)."""
+    t = re.sub(r"<[^>]+>", " ", str(html or "")).replace("&nbsp;", " ").replace("&amp;", "&")
+    return re.sub(r"\s+", " ", t).strip()
+
+
+# =====================================================================
+#  2.7 (C1): CHARTS AND THE DETAIL PANEL
+# =====================================================================
+# Drawn with QPainter (no QtCharts - one module less in the Windows build).
+def weekly_series(records, n_weeks=12, value=lambda r: r.get("rw_hour") or 0.0, end=None):
+    """[(label 'W48', total)] for n consecutive weeks ending at `end`
+    ((iso_year, iso_week)) or at the latest week in `records`; n_weeks=None
+    spans every week from the first record's week.  Weeks with nothing
+    count 0.  Uses each record's iso_year / iso_week as the page shows them."""
+    def monday(k):
+        try:
+            return datetime.date.fromisocalendar(k[0], k[1], 1)
+        except ValueError:
+            return datetime.date.fromisocalendar(k[0], 52, 1)
+
+    tot, keys = {}, []
+    for r in records:
+        y, w = r.get("iso_year"), r.get("iso_week")
+        try:
+            k = tuple(monday((int(y), int(w))).isocalendar()[:2])   # W53 of a 52-week year -> W52
+        except (TypeError, ValueError):
+            continue
+        tot[k] = tot.get(k, 0.0) + float(value(r) or 0.0)
+        keys.append(k)
+    if not keys and end is None:
+        return []
+    last = end or max(keys)
+    first = min(keys) if keys else last
+    out = []
+    d = monday(last)
+    stop = monday(first)
+    guard = 0
+    while True:
+        y, w, _ = d.isocalendar()
+        out.append(("W%02d" % w, tot.get((y, w), 0.0)))
+        guard += 1
+        if (n_weeks is not None and len(out) >= n_weeks) or (n_weeks is None and d <= stop) or guard > 5200:
+            break
+        d -= datetime.timedelta(days=7)
+    return list(reversed(out))
+
+
+class Sparkline(QWidget):
+    """A small trend line (the C1 op list)."""
+
+    def __init__(self, w=70, h=24):
+        super().__init__()
+        self.values, self.color = [], None
+        self.setFixedSize(w, h)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+
+    def set_values(self, values, color=None):
+        self.values, self.color = list(values), color
+        self.update()
+
+    def paintEvent(self, ev):
+        v = self.values
+        if len(v) < 2:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        mx = max(v) or 1.0
+        w, h = self.width(), self.height()
+        pts = [QPointF(2 + i * (w - 4) / (len(v) - 1), h - 3 - (h - 6) * x / mx) for i, x in enumerate(v)]
+        p.setPen(QPen(QColor(self.color or ctx.TH["accent"]), 1.6))
+        for a, b in zip(pts, pts[1:]):
+            p.drawLine(a, b)
+        p.end()
+
+
+class AreaChart(QWidget):
+    """A weekly line with a soft area under it, the value grid on the
+    right, week labels under it; hover shows 'W48 · 17.4 h' and a marker."""
+
+    def __init__(self, height=220, unit="h"):
+        super().__init__()
+        self.series, self.color, self.unit = [], None, unit
+        self.hover = None
+        self.setMinimumHeight(height)
+        self.setMouseTracking(True)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setFixedHeight(height)
+
+    def set_series(self, series, color=None):
+        self.series, self.color = list(series), color
+        self.hover = None
+        self.update()
+
+    def _geom(self):
+        pl, pr, pt, pb = 14, 42, 26, 24
+        return pl, pt, self.width() - pl - pr, self.height() - pt - pb
+
+    @staticmethod
+    def _nice(m):
+        if m <= 0:
+            return 1.0
+        e = 10 ** math.floor(math.log10(m / 4.0))
+        for k in (1, 2, 2.5, 5, 10):
+            if m / 4.0 <= k * e:
+                return k * e
+        return 10 * e
+
+    def _pts(self):
+        x0, y0, w, h = self._geom()
+        n = len(self.series)
+        st = self._nice(max([v for _l, v in self.series] or [0]))
+        top = st * 4
+        pts = []
+        for i, (_l, v) in enumerate(self.series):
+            x = x0 + (w * i / (n - 1) if n > 1 else w / 2)
+            pts.append(QPointF(x, y0 + h - h * (v / top if top else 0)))
+        return pts, st
+
+    def mouseMoveEvent(self, ev):
+        if len(self.series) < 1:
+            return
+        pts, _st = self._pts()
+        x = ev.position().x()
+        i = min(range(len(pts)), key=lambda k: abs(pts[k].x() - x))
+        if i != self.hover:
+            self.hover = i
+            self.update()
+
+    def leaveEvent(self, ev):
+        self.hover = None
+        self.update()
+
+    def paintEvent(self, ev):
+        th = ctx.TH
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        x0, y0, w, h = self._geom()
+        col = QColor(self.color or th["accent"])
+        f = QFont(self.font())
+        f.setPointSizeF(8.5)
+        p.setFont(f)
+        if not self.series:
+            p.setPen(QColor(th["muted"]))
+            p.drawText(self.rect(), Qt.AlignCenter, "No entries in this time frame")
+            p.end()
+            return
+        pts, st = self._pts()
+        for k in range(5):
+            y = y0 + h - h * k / 4.0
+            p.setPen(QPen(QColor(th["grid"]), 1))
+            p.drawLine(QPointF(x0, y), QPointF(x0 + w + 6, y))
+            p.setPen(QColor(th["muted"]))
+            p.drawText(QRectF(x0 + w + 10, y - 8, 40, 16), Qt.AlignLeft | Qt.AlignVCenter,
+                       ("%g" % (st * k)))
+        # the area: the line's colour fading to nothing at the bottom
+        path = QPainterPath(QPointF(pts[0].x(), y0 + h))
+        for pt in pts:
+            path.lineTo(pt)
+        path.lineTo(QPointF(pts[-1].x(), y0 + h))
+        path.closeSubpath()
+        g = QLinearGradient(0, y0, 0, y0 + h)
+        c1, c2 = QColor(col), QColor(col)
+        c1.setAlpha(110)
+        c2.setAlpha(8)
+        g.setColorAt(0, c1)
+        g.setColorAt(1, c2)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(g))
+        p.drawPath(path)
+        p.setPen(QPen(col, 2))
+        for a, b in zip(pts, pts[1:]):
+            p.drawLine(a, b)
+        n = len(self.series)
+        step = max(1, int(math.ceil(n / 8.0)))
+        p.setPen(QColor(th["muted"]))
+        right = -1e9
+        for i, (lab, _v) in enumerate(self.series):
+            if i % step == 0:
+                lx = min(max(pts[i].x() - 24, 0), self.width() - 48)
+                if lx >= right:            # a label never runs into the one before
+                    p.drawText(QRectF(lx, y0 + h + 4, 48, 16), Qt.AlignCenter, lab)
+                    right = lx + 48
+        i = self.hover if self.hover is not None else None
+        if i is not None and 0 <= i < n:
+            pt = pts[i]
+            p.setPen(QPen(QColor(th["muted"]), 1))
+            p.drawLine(QPointF(pt.x(), y0), QPointF(pt.x(), y0 + h))
+            p.setPen(QPen(QColor("#FFFFFF"), 2))
+            p.setBrush(col)
+            p.drawEllipse(pt, 5, 5)
+            txt = "%s · %s %s" % (self.series[i][0], fmt_num(self.series[i][1]), self.unit)
+            bf = QFont(f)
+            bf.setBold(True)
+            tw = QFontMetrics(bf).horizontalAdvance(txt) + 16
+            bx = min(max(x0, pt.x() - tw / 2), x0 + w - tw)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(th["surf2"]))
+            p.drawRoundedRect(QRectF(bx, y0 - 2, tw, 20), 6, 6)
+            p.setPen(QColor(th["text"]))
+            p.setFont(bf)
+            p.drawText(QRectF(bx, y0 - 2, tw, 20), Qt.AlignCenter, txt)
+        p.end()
+
+
+def fmt_num(v):
+    return ("%.2f" % float(v or 0)).rstrip("0").rstrip(".") or "0"
+
+
+class Inspector(QFrame):
+    """The C1 detail panel on the right of a page: a small caption, a big
+    title, key / value lines, any widgets (a chart), a button at the foot.
+    It can be closed and opened from the page's title row."""
+
+    W = 310
+    MIN_VIEW = 1000           # below this page width the panel steps aside
+
+    def __init__(self, empty_text="Click a row to see its details here."):
+        super().__init__()
+        self.wanted = True
+        self.toggle_btn = None
+        self.setProperty("card", True)
+        self.setFixedWidth(self.W)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(6)
+        self.cap = QLabel("")
+        self.title = QLabel("")
+        self.title.setWordWrap(True)
+        self.kv = QVBoxLayout()
+        self.kv.setSpacing(0)
+        self.extra = QVBoxLayout()
+        self.extra.setSpacing(6)
+        self.empty = label(empty_text, muted=True, wrap=True)
+        lay.addWidget(self.cap)
+        lay.addWidget(self.title)
+        lay.addWidget(self.empty)
+        lay.addLayout(self.kv)
+        lay.addLayout(self.extra)
+        lay.addStretch(1)
+        self.foot = QHBoxLayout()
+        lay.addLayout(self.foot)
+        self.paint()
+
+    def fit_view(self, vw):
+        need = self.MIN_VIEW
+        g = getattr(self, "grid", None)
+        if g is not None:
+            # the open modules' least width + the panel: below that it steps aside
+            mins = [max(c.minimumWidth(), g.MIN_W) if len(g.shown()) > 1 else c.minimumWidth()
+                    for c, _k in g.shown()]
+            gmin = max(sum(mins) + g.sp * max(0, len(mins) - 1), g.minimumSizeHint().width())
+            need = max(need, gmin + self.W + 14 + 4)
+        on = self.wanted and vw >= need
+        if on != (not self.isHidden()):
+            self.setVisible(on)
+
+    def make_toggle(self):
+        """The title-row button that opens / closes the panel."""
+        def flip():
+            self.wanted = not self.wanted
+            self.setVisible(self.wanted)
+            sp = self.parentWidget()
+            while sp is not None and not isinstance(sp, ScrollPage):
+                sp = sp.parentWidget()
+            if sp is not None:
+                sp.schedule_refit()
+        self.toggle_btn = IconButton("panel", "Show / hide the detail panel", flip)
+        return self.toggle_btn
+
+    def paint(self):
+        th = ctx.TH
+        self.cap.setStyleSheet("color: %s; font-size: 8.5pt; font-weight: 600; letter-spacing: .5px;"
+                               % th["muted"])
+        self.title.setStyleSheet("font-size: 15pt; font-weight: 700; color: %s;" % th["text"])
+
+    def _clear(self, lay):
+        while lay.count():
+            it = lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+
+    def show_empty(self, caption="", title=""):
+        self.cap.setText(caption)
+        self.title.setText(title)
+        self.title.setVisible(bool(title))
+        self.empty.show()
+        self._clear(self.kv)
+
+    def set_rows(self, caption, title, rows):
+        """rows: [(key, value[, colour])]"""
+        self.cap.setText(caption)
+        self.title.setText(title)
+        self.title.setVisible(bool(title))
+        self.empty.hide()
+        self._clear(self.kv)
+        th = ctx.TH
+        for r in rows:
+            k, v = r[0], r[1]
+            col = r[2] if len(r) > 2 and r[2] else th["text"]
+            line = QFrame()
+            line.setObjectName("InspRow")
+            ll = QHBoxLayout(line)
+            ll.setContentsMargins(0, 7, 0, 7)
+            kl = QLabel(str(k))
+            kl.setStyleSheet("color: %s;" % th["muted"])
+            vl = QLabel(str(v))
+            vl.setStyleSheet("color: %s;" % col)
+            vl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            vl.setWordWrap(True)
+            ll.addWidget(kl)
+            ll.addWidget(vl, 1)
+            line.setStyleSheet("QFrame#InspRow { border: none; border-bottom: 1px solid %s; }"
+                               % th["border"])
+            self.kv.addWidget(line)
+
+    def section(self, text):
+        l = QLabel(text)
+        l.setStyleSheet("color: %s; font-size: 8.5pt; font-weight: 600; letter-spacing: .5px; "
+                        "padding-top: 8px;" % ctx.TH["muted"])
+        return l
+
+
+class OpList(QWidget):
+    """The C1 cause op list: 'op 9' bold, its description under it, a
+    12-week trend line and the hours on a heat-coloured pill; one picked.
+    items: [(key, code, desc, hours text, pill colour, trend values, tip)]"""
+    picked = Signal(object)
+    ROW = 52
+
+    def __init__(self):
+        super().__init__()
+        self.items, self.sel = [], None
+        self.setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.zoom = 1.0
+
+    def set_zoom(self, z):
+        self.zoom = max(0.6, min(2.0, z))
+        self.set_items(self.items, self.sel)
+
+    def row_h(self):
+        return int(self.ROW * self.zoom)
+
+    def set_items(self, items, sel=None):
+        self.items = list(items)
+        keys = [it[0] for it in self.items if it[0] is not None]     # 'Other' is not picked
+        self.sel = sel if (sel is not None and sel in keys) else (keys[0] if keys else None)
+        self.setFixedHeight(max(1, len(self.items)) * self.row_h() + 4)
+        self.update()
+
+    def clear(self):
+        self.set_items([])
+
+    def mousePressEvent(self, ev):
+        i = int(ev.position().y() // self.row_h())
+        if 0 <= i < len(self.items) and self.items[i][0] is not None:
+            self.sel = self.items[i][0]
+            self.update()
+            self.picked.emit(self.sel)
+
+    def event(self, ev):
+        if ev.type() == QEvent.ToolTip:
+            i = int(ev.pos().y() // self.row_h())
+            if 0 <= i < len(self.items) and self.items[i][6]:
+                QToolTip.showText(ev.globalPos(), self.items[i][6], self)
+            else:
+                QToolTip.hideText()
+            return True
+        return super().event(ev)
+
+    def paintEvent(self, ev):
+        th = ctx.TH
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        W = self.width()
+        rh = self.row_h()
+        z = self.zoom
+        bf = QFont(self.font()); bf.setBold(True); bf.setPointSizeF(10.5 * z)
+        sf = QFont(self.font()); sf.setPointSizeF(8.5 * z)
+        pf = QFont(self.font()); pf.setBold(True); pf.setPointSizeF(9.5 * z)
+        pill_w = int(78 * z)
+        spark_w = int(72 * z)
+        for i, (key, code, desc, val, pcol, trend, _tip) in enumerate(self.items):
+            y = i * rh
+            r = QRectF(0, y + 2, W, rh - 4)
+            if key is not None and key == self.sel:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(th["rail_active_bg"] if th["name"] == "night" else th["sel_row"]))
+                p.drawRoundedRect(r, 10, 10)
+            tx = 12
+            tw = W - tx - pill_w - spark_w - 24
+            p.setPen(QColor(th["text"]))
+            p.setFont(bf)
+            p.drawText(QRectF(tx, y + 6, tw, rh / 2 - 4), Qt.AlignLeft | Qt.AlignVCenter,
+                       QFontMetrics(bf).elidedText(code, Qt.ElideRight, int(tw)))
+            p.setFont(sf)
+            p.setPen(QColor(th["muted"]))
+            p.drawText(QRectF(tx, y + rh / 2, tw, rh / 2 - 6), Qt.AlignLeft | Qt.AlignVCenter,
+                       QFontMetrics(sf).elidedText(desc, Qt.ElideRight, int(tw)))
+            # the trend line
+            if trend and len(trend) > 1:
+                sx = W - pill_w - spark_w - 14
+                mx = max(trend) or 1.0
+                pts = [QPointF(sx + k * spark_w / (len(trend) - 1),
+                               y + rh - 12 - (rh - 24) * v / mx) for k, v in enumerate(trend)]
+                up = trend[-1] >= trend[-2]
+                p.setPen(QPen(QColor("#FF453A" if up else "#30D158"), 1.5))
+                for a, b in zip(pts, pts[1:]):
+                    p.drawLine(a, b)
+            # the hours on its pill
+            pr = QRectF(W - pill_w - 6, y + (rh - 26 * z) / 2, pill_w, 26 * z)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(pcol or th["accent"]))
+            p.drawRoundedRect(pr, 6, 6)
+            p.setPen(QColor("#FFFFFF"))
+            p.setFont(pf)
+            p.drawText(pr.adjusted(0, 0, -8, 0), Qt.AlignRight | Qt.AlignVCenter, val)
+        p.end()
+
+
+def with_inspector(grid, inspector):
+    """The page's modules with the detail panel at their right (C1)."""
+    w = QWidget()
+    h = QHBoxLayout(w)
+    h.setContentsMargins(0, 0, 0, 0)
+    h.setSpacing(14)
+    h.addWidget(grid, 1)
+    h.addWidget(inspector, 0, Qt.AlignTop)
+    inspector.grid = grid
+    return w

@@ -13,14 +13,15 @@ import re
 import traceback
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QWidget, QHBoxLayout, QMessageBox, QFileDialog
+from PySide6.QtWidgets import QWidget, QHBoxLayout, QMessageBox, QFileDialog, QFrame
 
 from wip_core import (ALL, bottleneck_flow, bottleneck_matrix, bottleneck_wait_ranking,
                       export_bottleneck_to_excel, format_wf_hours, iso_year_week, norm_text,
                       sold_count_by_date_for_part, time_mode_to_date_range, week_offset)
 from qt_widgets import (ctx, Splitter, ModuleCard, DataTable, FilterBar, Toggle, Seg, label,
                         ZoomControl, OUTLIER_COLOR, heat_color, heat_scale, FlowLayout, hbox,
-                        HeatLegend, ModuleGrid, page_layout, page_head, export_button)
+                        HeatLegend, ModuleGrid, page_layout, page_head, export_button,
+                        table_spec, export_tables, export_view_dialog)
 
 EMPTY_FLOW = {"completed": {}, "completed_no_x": {}, "queue": {}, "left": {}, "skipped": {},
               "arrived": {}, "passed": {}, "waiting_end": {}}
@@ -37,55 +38,67 @@ class Page(QWidget):
         self.timer.timeout.connect(self.refresh)
 
         outer = page_layout(self)
+        # 2.7 (C1): the two modules as a switch group in the title row
+        self.t_wait = Toggle("Longest wait, per serial", checked=True, slot=self.rebuild_panels)
+        self.t_day = Toggle("Parts at each operation, day by day", checked=True, slot=self.rebuild_panels)
+        mods = QFrame()
+        mods.setProperty("segbox", True)
+        ml = QHBoxLayout(mods)
+        ml.setContentsMargins(3, 3, 3, 3)
+        ml.setSpacing(2)
+        for t, short in ((self.t_wait, "Longest wait"), (self.t_day, "Day by day")):
+            t.setToolTip(t.text().strip())
+            t.setText(Toggle.PAD + short)
+            ml.addWidget(t)
+        exp = export_button(self.do_export)
+        exp.setToolTip("Full report, then both modules as they are shown")
         page_head(outer, "Part Bottleneck", "Where parts wait, and how many sit at each operation",
-                  export_button(self.do_export))
+                  mods, exp)
 
         # On by default here: the question this page answers ("what is
         # stuck right now") is about the floor, not parts that shipped.
         self.bar = FilterBar(week_start_fn=lambda: ctx.db.week_start("bottleneck"),
-                             part_multi=False, wip_label="By WIP part")
+                             part_multi=False, wip_label="By WIP part", options_fold=True)
         self.bar.wip.setChecked(True)
         self.bar.remember("bottleneck")          # 2.1.1: last filters per account
         self.bar.changed.connect(self.schedule)
         self.bar.eng_grp_changed.connect(self.cascade)
         outer.addWidget(self.bar)
 
-        opts = QWidget()
-        of = FlowLayout(opts, 8)
+        # 2.7 (C1): the view options fold away behind the filter bar's "Options"
+        add = self.bar.add_option
         self.wait_unit = Seg([("Hours", "hours"), ("Days", "days")], "days")
         self.wait_unit.changed.connect(lambda _v: self.schedule())
-        of.addWidget(hbox(label("Wait as", muted=True), self.wait_unit, spacing=8))
+        add(hbox(label("Wait as", muted=True), self.wait_unit, spacing=8))
         self.t_show_wait = Toggle("Waiting", checked=True, slot=lambda: self._toggle_show(self.t_show_wait))
         self.t_show_done = Toggle("Finished", checked=True, slot=lambda: self._toggle_show(self.t_show_done))
         # A step moved past without its X is finished all the same, on the
         # day of its last entry; off gives exactly the shop's Excel numbers.
         self.t_nox = Toggle("Count finished without X", checked=True, slot=self.schedule)
-        of.addWidget(hbox(label("Show", muted=True), self.t_show_wait, self.t_show_done,
-                          self.t_nox, spacing=8))
+        add(hbox(label("Show", muted=True), self.t_show_wait, self.t_show_done, spacing=8))
+        add(self.t_nox)
+        for t in (self.t_show_wait, self.t_show_done):    # counted in "Options · n on"
+            self.bar.opt_items.append(t)
+            t.toggled.connect(lambda _on: self.bar.paint_options())
+        self.bar.paint_options()
         self.t_noclean = Toggle("Remove clean ops", checked=True, slot=self.schedule)
         self.t_dedupe = Toggle("One entry per op", checked=True, slot=self.schedule)
-        of.addWidget(self.t_noclean)
-        of.addWidget(self.t_dedupe)
-        outer.addWidget(opts)
+        add(self.t_noclean)
+        add(self.t_dedupe)
 
+        # the time frame / notes and the zoom on one line
         orow = QHBoxLayout()
         orow.setSpacing(8)
-        orow.addWidget(label("MODULES", section=True))
-        self.t_wait = Toggle("Longest wait, per serial", checked=True, slot=self.rebuild_panels)
-        self.t_day = Toggle("Parts at each operation, day by day", checked=True, slot=self.rebuild_panels)
-        orow.addWidget(self.t_wait)
-        orow.addWidget(self.t_day)
-        orow.addStretch(1)
+        self.filter_lbl = label("", muted=True)
+        self.filter_lbl.setWordWrap(True)
+        orow.addWidget(self.filter_lbl, 1)
         self.zoom = ZoomControl(lambda: [self.wait_t, self.day_t])
         orow.addWidget(self.zoom)
         outer.addLayout(orow)
-        self.filter_lbl = label("", muted=True)
-        self.filter_lbl.setWordWrap(True)
-        outer.addWidget(self.filter_lbl)
 
         self.grid = ModuleGrid()
         outer.addWidget(self.grid)
-        self.wait = ModuleCard("Longest wait, per serial", "", on_export=self.do_export)
+        self.wait = ModuleCard("Longest wait, per serial", "", on_export=self.export_wait_view)
         self.wait_t = DataTable()
         self.wait_t.tiles = True
         self.wait_t.tile_radius = 7
@@ -96,7 +109,7 @@ class Page(QWidget):
         # the numbers carry their own (the serials they count)
         self.day = ModuleCard("Parts at each operation, day by day",
                               "waiting = here at the end of the day · finished = closed by its X "
-                              "that day", on_export=self.do_export)
+                              "that day", on_export=self.export_day_view)
         self.day_t = DataTable()
         self.day_t.tiles = True
         self.day_t.tile_radius = 7
@@ -258,7 +271,9 @@ class Page(QWidget):
     def fill_day(self, pk, d1, d2, data, wanted, no_clean, dedupe, bad, ws, text):
         days = data["days"]
         th = ctx.TH
-        cols = [("OPERATION", 90), ("DESCRIPTION", 190), ("PASSED", 66), ("WAITING NOW", 104)]
+        # 2.7: the fixed columns kept narrow - the days are what is read;
+        # a long description ends in "…" and shows whole on hover
+        cols = [("OP", 46), ("DESC", 66), ("PASSED", 56), ("WAITING", 66)]
         show_wait, show_done = self.t_show_wait.isChecked(), self.t_show_done.isChecked()
         both = show_wait and show_done
         flow = bottleneck_flow(ctx.db, pk, d1, d2, serial_keys=wanted or None,
@@ -392,6 +407,9 @@ class Page(QWidget):
                             align=align, plain_key="dim", cell_bg=cbg, cell_fg=cfg,
                             row_sep=True, cell_span=span, head_span=head_span,
                             vertical_head=True)
+        for ri, col in enumerate(data["route"]):
+            if col.get("desc"):
+                tips.setdefault((ri, 1), str(col["desc"]))
         self.day_t.cell_tip = tips
 
     def fill_wait(self, pk, d1, d2, wanted, no_clean, dedupe, bad):
@@ -429,10 +447,60 @@ class Page(QWidget):
         try:
             export_bottleneck_to_excel(path, self.last["part"], self.last["label"],
                                        self.last["data"])
+            # 2.7 (C1): then the open modules as they are shown
+            extra = [(n, sp) for t, c, n, sp in (
+                (self.t_wait, self.wait, "LONGEST WAIT AS SHOWN", self.wait_spec),
+                (self.t_day, self.day, "DAY BY DAY AS SHOWN", self.day_spec))
+                if (t.isChecked() or c.detached) for sp in [sp()] if sp]
+            if extra:
+                export_tables(path, extra, append=True)
         except Exception as e:
             QMessageBox.critical(self, "Export failed", "%s\n\n%s" % (e, traceback.format_exc()))
             return
         ctx.status("Exported: " + path)
+
+    # ---- 2.7 (C1): as shown ----
+    def _note(self):
+        # the filter line already starts with the time label
+        return "%s  |  %s" % (self.last["part"] or "-", self.filter_lbl.text())
+
+    def wait_spec(self):
+        if not self.wait_t.rows:
+            return None
+        sp = table_spec(self.wait_t, "PART BOTTLENECK - LONGEST WAIT, PER SERIAL", self._note())
+        sp["numeric"] = list(range(2, len(sp["columns"])))
+        return sp
+
+    def day_spec(self):
+        if not self.day_t.rows:
+            return None
+        sp = table_spec(self.day_t, "PART BOTTLENECK - PARTS AT EACH OPERATION, DAY BY DAY",
+                        self._note(), "waiting = here at the end of the day · finished = closed "
+                                      "by its X that day · W / F columns per day")
+        # a day's W | F pair is one header over two columns on screen; in
+        # Excel each column needs its own header or the F half is left out
+        cols = sp["columns"]
+        for c, h in enumerate(cols):
+            if h.endswith("  W | F") and c + 1 < len(cols) and not cols[c + 1].strip():
+                day = h[:-len("  W | F")]
+                cols[c], cols[c + 1] = day + "  W", day + "  F"
+        # the narrow week-break columns: one neutral fill, whatever the theme
+        gaps = {c for c, w in enumerate(sp["widths"]) if w and w <= 8}
+        sp["cell_bg"] = {k: ("#C9CFD8" if k[1] in gaps else v) for k, v in sp["cell_bg"].items()}
+        sp["numeric"] = list(range(2, len(sp["columns"])))
+        return sp
+
+    def _export_one(self, name, sheet, fn):
+        if not self.last["data"]:
+            QMessageBox.warning(self, "Nothing to export", "Open the page first.")
+            return
+        export_view_dialog(self, "Bottleneck_%s_%s" % (name, self.last["part"]), lambda: [(sheet, fn())])
+
+    def export_wait_view(self):
+        self._export_one("Longest_wait", "LONGEST WAIT AS SHOWN", self.wait_spec)
+
+    def export_day_view(self):
+        self._export_one("Day_by_day", "DAY BY DAY AS SHOWN", self.day_spec)
 
     def refresh_theme(self):
         if self.built:

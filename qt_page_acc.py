@@ -24,7 +24,8 @@ from wip_core import (WEEKDAY_NAMES, ACC_COLORS, ACC_FLAG_KINDS, acc_board, acc_
                       route_step, save_prefs, short_part, week_bounds, week_offset)
 from qt_widgets import (ctx, LazyRefresh, Splitter, Card, ModuleCard, Toggle, FlowLayout, label, button, hbox,
                         page_layout, page_head, mix, analyses_export_dialog,
-                        analyses_import_dialog)
+                        analyses_import_dialog, Chip, export_button, export_view_dialog,
+                        relayout_up)
 from qt_theme import FONT
 
 RW_RED = "#E0443A"
@@ -547,7 +548,9 @@ class Page(QWidget):
                          tip="Every saved analysis (custom and lead time) into one Excel "
                              "file - a copy that outlives the database."),
                   button("Import analyses", slot=self.import_analyses,
-                         tip="Builds the analyses again from such an Excel file."))
+                         tip="Builds the analyses again from such an Excel file."),
+                  # 2.7 (C1): the board, the daily report and the target as shown
+                  export_button(self.do_export))
 
         # one row that wraps on a narrow window (never a sideways page)
         row_w = QWidget()
@@ -581,7 +584,12 @@ class Page(QWidget):
                            button("This week", slot=self.this_week), spacing=6))
         # off by default: the board is about what is on the floor
         self.t_all = Toggle("Show sold / TECO / MRB / SCRAP", slot=self.schedule)
-        row.addWidget(self.t_all)
+        # 2.7 (C1): the page's option folds away behind "Options · n on"
+        self.opt_chip = Chip("Options")
+        self.opt_chip.setToolTip("This page's own options - click to show or hide them")
+        self.opt_chip.clicked.connect(self.toggle_options)
+        self.t_all.toggled.connect(lambda _v: self.paint_options())
+        row.addWidget(self.opt_chip)
         self.zoom_lbl = label("100%")
         row.addWidget(hbox(label("Zoom", muted=True),
                            button("−", icon_only=True, slot=lambda: self.zoom_step(-1)),
@@ -589,13 +597,21 @@ class Page(QWidget):
                            button("+", icon_only=True, slot=lambda: self.zoom_step(1)),
                            button("Fit", slot=self.fit), spacing=6))
         bv.addWidget(row_w)
+        self.opt_row = QFrame()
+        self.opt_row.setProperty("optrow", True)
+        orl = FlowLayout(self.opt_row, 8)
+        orl.setContentsMargins(10, 7, 10, 7)
+        orl.addWidget(self.t_all)
+        self.opt_row.hide()
+        bv.addWidget(self.opt_row)
+        self.paint_options()
         self.week_lbl = label("", muted=True)
         self.info_lbl = label("", muted=True, wrap=True)
         bv.addWidget(self.info_lbl)
 
         # the board | the side panel, a handle between; the side panel can
         # be hidden to a thin strip and the board takes the room (ACC1)
-        self.board_card = ModuleCard("Waiting parts kanban", "")
+        self.board_card = ModuleCard("Waiting parts kanban", "", on_export=self.export_board_view)
         self.board_card.fold_btn.hide()
         self.board_card.title_lbl.setTextFormat(Qt.RichText)
         self.legend = QLabel("")
@@ -621,7 +637,7 @@ class Page(QWidget):
         sl = QVBoxLayout(self.side)
         sl.setContentsMargins(0, 0, 0, 0)
         sl.setSpacing(12)
-        self.daily_card = ModuleCard("Daily report", "")
+        self.daily_card = ModuleCard("Daily report", "", on_export=self.export_daily_view)
         # v71: in the card's own head, so the side cards line up with the
         # board's top edge
         self.daily_card.add_extra(button("Hide  ›", slot=lambda: self.set_side(False)))
@@ -631,14 +647,14 @@ class Page(QWidget):
         self.daily = DailyChart()
         self.daily_card.content_lay.addWidget(self.daily)
         sl.addWidget(self.daily_card)
-        self.target_card = ModuleCard("Weekly target", "")
+        self.target_card = ModuleCard("Weekly target", "", on_export=self.export_target_view)
         self.targets = TargetBars()
         self.target_card.content_lay.addWidget(self.targets)
         sl.addWidget(self.target_card)
         sl.addStretch(1)
         for c in (self.daily_card, self.target_card):
             c.win_btn.hide()
-        self.side.setMinimumWidth(250)
+        self.side.setMinimumWidth(300)
 
         self.split = Splitter(Qt.Horizontal)
         self.split.setChildrenCollapsible(False)
@@ -660,6 +676,9 @@ class Page(QWidget):
         body.addWidget(self.split, 1)
         body.addWidget(self.strip)
         bv.addLayout(body, 1)
+        # 2.7 (C1): one line of what the board holds, at the bottom
+        self.sum_lbl = label("", muted=True)
+        bv.addWidget(self.sum_lbl)
         if ctx.prefs.get("acc_side_hidden"):
             self.set_side(False, save=False)
 
@@ -809,7 +828,8 @@ class Page(QWidget):
     def _size_side(self):
         w = self.split.width()
         if w > 600:
-            self.split.setSizes([w - 290, 290])
+            # 2.7 (C1): 340 - the card heads carry an export icon now
+            self.split.setSizes([w - 340, 340])
 
     def reload(self):
         if self.built:
@@ -833,6 +853,7 @@ class Page(QWidget):
             self.info_lbl.setText(self.empty_text)
             for w in (self.board, self.daily, self.targets):
                 w.set_data(None)
+            self.sum_lbl.setText("")
             return
         d1, d2 = self.current_week()
         bad = set()
@@ -876,6 +897,10 @@ class Page(QWidget):
         self.board.set_data(self.data)
         self.daily.set_data(self.data)
         self.targets.set_data(self.data)
+        n_groups = len(self.board.model()[3])
+        self.sum_lbl.setText("%s  ·  %d part%s  ·  %d group%s  ·  %d serial%s on the board" % (
+            name, len(parts), "" if len(parts) == 1 else "s", n_groups,
+            "" if n_groups == 1 else "s", n_on, "" if n_on == 1 else "s"))
         self.paint_week_btn()
         if self.fit_on:
             QTimer.singleShot(0, self.fit)
@@ -883,6 +908,152 @@ class Page(QWidget):
     def refresh_theme(self):
         if self.data:
             self.refresh()
+
+    # ---- 2.7 (C1): options fold ----
+    def toggle_options(self):
+        self.opt_row.setVisible(self.opt_row.isHidden())
+        self.paint_options()
+        relayout_up(self)
+
+    def paint_options(self):
+        self.opt_chip.set_state("Options", "%d on" % (1 if self.t_all.isChecked() else 0),
+                                False, not self.opt_row.isHidden())
+
+    # ---- 2.7 (C1): Excel, as shown ----
+    def _note(self):
+        d = self.data
+        if not d:
+            return ""
+        y, wk = d["week"]
+        return "%s   |   FW%d %d  %s – %s   |   %s" % (
+            d["name"], wk, y, d["d1"].strftime("%d.%m.%Y") if d.get("d1") else "",
+            d["d2"].strftime("%d.%m.%Y") if d.get("d2") else "",
+            "sold / TECO / MRB / SCRAP shown" if self.t_all.isChecked() else
+            "sold / TECO / MRB / SCRAP left out")
+
+    @staticmethod
+    def _spec(title, note, cols, widths, rows, bold=(), cell_bg=None, numeric=(), chart=None):
+        return dict(title=title, note=note, footer="", columns=cols, widths=widths, rows=rows,
+                    row_bg=["a" if i % 2 == 0 else "b" for i in range(len(rows))],
+                    row_bold=[i in bold for i in range(len(rows))], groups=[], merge_cols=[],
+                    cell_span={}, cell_bg=cell_bg or {}, plain=set(), numeric=list(numeric),
+                    num_format="0.0", chart=chart)
+
+    def board_spec(self):
+        """Every serial on the board: group by group, step by step, longest
+        wait first - the same order as the board."""
+        if not self.data:
+            return None
+        parts, color, name, groups, cols, _max = self.board.model()
+        labels = self.data["board"].get("labels") or {}
+        show_rw = bool(self.data["def"].get("show_rework"))
+        head = ["GROUP", "PART", "STEP", "SERIAL", "DAYS", "STATE"] + (["REWORK"] if show_rw else [])
+        rows, bg, bold = [], {}, []
+        for g, items in zip(groups, cols):
+            n = sum(len(sers) for _k, sers in items)
+            bold.append(len(rows))
+            rows.append([g, "", "", "%d serial%s" % (n, "" if n == 1 else "s"), None, ""]
+                        + ([""] if show_rw else []))
+            for (pk, step), sers in items:
+                lab = labels.get((pk, step), step)
+                if not sers:
+                    rows.append(["", name.get(pk, pk), lab, "-", None, ""] + ([""] if show_rw else []))
+                    bg[(len(rows) - 1, 1)] = color.get(pk)
+                    continue
+                for e in sers:
+                    rows.append(["", name.get(pk, pk), lab, e["serial"], e.get("days"),
+                                 "being worked" if e.get("running") else "waiting"]
+                                + ([", ".join(e.get("rw_ops") or [])] if show_rw else []))
+                    bg[(len(rows) - 1, 1)] = color.get(pk)
+        return self._spec("CUSTOM ANALYSIS · WAITING PARTS KANBAN", self._note(), head,
+                          [110, 110, 70, 120, 60, 110] + ([140] if show_rw else []), rows,
+                          bold=bold, cell_bg={k: v for k, v in bg.items() if v}, numeric=[4])
+
+    def _parts(self):
+        d = self.data["def"]
+        parts = [q for q in d.get("parts") or [] if q.get("part_key")]
+        return [(q["part_key"], short_part(q["part_key"]) or q["part_key"],
+                 q.get("color") or ACC_COLORS[i % len(ACC_COLORS)]) for i, q in enumerate(parts)]
+
+    def daily_spec(self):
+        if not self.data or self.data.get("d1") is None:
+            return None
+        parts = self._parts()
+        fin = self.data["board"]["finished"]
+        days = [self.data["d1"] + datetime.timedelta(days=i) for i in range(7)]
+        rows = []
+        for dd in days:
+            vals = [fin.get((pk, dd), 0) for pk, _n, _c in parts]
+            rows.append(["%s %s" % (DAY_SHORT[dd.weekday()], dd.strftime("%d.%m"))] + vals + [sum(vals)])
+        rows.append(["WEEK"] + [sum(r[i] for r in rows) for i in range(1, len(parts) + 2)])
+        cols = ["DAY"] + [n for _pk, n, _c in parts] + ["TOTAL"]
+        spec = self._spec("CUSTOM ANALYSIS · DAILY REPORT (finished their last chosen step)",
+                          self._note(), cols, [90] + [100] * (len(cols) - 1), rows,
+                          bold=[len(rows) - 1], numeric=range(1, len(cols)))
+        spec["num_format"] = "0"
+        spec["fit_page"] = True
+        # the chart: the 7 days (not the WEEK line), stacked by part
+        spec["chart"] = dict(title="Daily report", cats=0, y_title="serials", y_format="0",
+                             series=[(i + 1, c) for i, (_pk, _n, c) in enumerate(parts)],
+                             rows=7)
+        return spec
+
+    def target_spec(self):
+        if not self.data:
+            return None
+        d = self.data["def"]
+        parts = [q for q in d.get("parts") or [] if q.get("part_key")]
+        fin = self.data["board"]["finished"]
+        targets = d.get("targets") or {}
+        done_by = {}
+        for (pk, _day), n in fin.items():
+            done_by[pk] = done_by.get(pk, 0) + n
+        rows, bold = [], []
+        stgs = []
+        for q in parts:
+            s_ = (q.get("stg") or "").strip()
+            if s_ and s_ not in stgs:
+                stgs.append(s_)
+        for s_ in stgs:
+            members = [q["part_key"] for q in parts if (q.get("stg") or "").strip() == s_]
+            n_done = sum(done_by.get(pk, 0) for pk in members)
+            try:
+                target = int(targets.get(s_) or 0)
+            except (TypeError, ValueError):
+                target = 0
+            left = max(0, target - n_done)
+            bold.append(len(rows))
+            rows.append([s_, "", n_done, target or None, left if target else None,
+                         ("%d to go" % left) if left else "reached"])
+            for pk in members:
+                rows.append(["", short_part(pk) or pk, done_by.get(pk, 0), None, None, ""])
+        if not rows:
+            return None
+        return self._spec("CUSTOM ANALYSIS · WEEKLY TARGET", self._note(),
+                          ["STG GROUP", "PART", "DONE", "TARGET", "TO GO", "STATE"],
+                          [110, 110, 70, 70, 70, 90], rows, bold=bold, numeric=[2, 3, 4])
+
+    def sheets(self):
+        return [("KANBAN AS SHOWN", self.board_spec()), ("DAILY REPORT", self.daily_spec()),
+                ("WEEKLY TARGET", self.target_spec())]
+
+    def _export(self, name, fn):
+        if not self.data:
+            QMessageBox.warning(self, "Nothing to export", "Pick an analysis first.")
+            return
+        export_view_dialog(self, "Custom_%s_%s_FW%d" % (self.data["name"], name, self.data["week"][1]), fn)
+
+    def export_board_view(self):
+        self._export("kanban", lambda: [self.sheets()[0]])
+
+    def export_daily_view(self):
+        self._export("daily", lambda: [self.sheets()[1]])
+
+    def export_target_view(self):
+        self._export("target", lambda: [self.sheets()[2]])
+
+    def do_export(self):
+        self._export("all", self.sheets)
 
     def annotations_changed(self):
         self.schedule()

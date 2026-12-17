@@ -35,6 +35,21 @@ def theme(name):
         # v69 design: a light rail in day mode, the page's own panel colour
         th.update(rail_bg="#FFFFFF", rail_fg="#5E6470", rail_active_bg="#E3ECFC",
                   rail_active_fg="#1F63D6")
+    else:
+        # 2.7 (C1 "Graphite"): Apple-like dark greys, the system blue as the
+        # one accent.  Only surfaces change - every heat / waterfall / flag
+        # colour key keeps its value, so no number reads differently.
+        th.update(bg="#1C1C1E", card="#232325", surf2="#2C2C2E", field="#2C2C2E",
+                  text="#F2F2F7", muted="#98989F", header="#1C1C1E",
+                  header_txt="#F2F2F7", header_sub="#98989F",
+                  accent="#0A84FF", accent_hover="#409CFF", danger="#FF453A",
+                  border="#38383A", grid="#2F2F31", head_cell="#2C2C2E",
+                  head_cell_txt="#E5E5EA", row_a="#232325", row_b="#28282A",
+                  subtotal="#24324A", sel_row="#1F3A5F", sel_edge="#0A84FF",
+                  title_fg="#F2F2F7", rail_bg="#252527", rail_fg="#D1D1D6",
+                  rail_active_bg="#3A3A3C", rail_active_fg="#FFFFFF",
+                  rail_sec="#8E8E93")
+    th.setdefault("rail_sec", th["muted"])
     return th
 
 
@@ -88,12 +103,15 @@ QLabel#LastUpdated b { color: %(header_txt)s; }
 
 /* ---------- page head ---------- */
 QLabel#PageTitle { font-size: 17pt; font-weight: 700; color: %(text)s; }
+QLabel#PageSubInline { color: %(muted)s; font-size: 10pt; padding-top: 6px; }
 QLabel#PageSub { color: %(muted)s; }
 QLabel[muted="true"] { color: %(muted)s; }
 QLabel[section="true"] { color: %(muted)s; font-size: 10pt; font-weight: 700; letter-spacing: 1px; }
 
 /* ---------- cards ---------- */
-QFrame[card="true"] { background: %(card)s; border: 1px solid %(border)s; border-radius: 10px; }
+QFrame[card="true"] { background: %(card)s; border: 1px solid %(border)s; border-radius: 14px; }
+QFrame[summary="true"] { background: transparent; border: none; }
+QFrame[optrow="true"] { background: %(surf2)s; border: 1px solid %(border)s; border-radius: 12px; }
 QFrame[card="true"] QLabel { background: transparent; }
 QLabel#CardTitle { font-size: 11.5pt; font-weight: 700; }
 QFrame[popup="true"] { background: %(card)s; border: 1px solid %(accent)s; border-radius: 10px; }
@@ -111,12 +129,14 @@ QPushButton[danger="true"] { color: %(danger)s; }
 QPushButton[flat="true"] { border: none; background: transparent; }
 QPushButton[flat="true"]:hover { color: %(accent)s; }
 QPushButton[icon="true"] { padding: 4px; min-width: 22px; }
-QPushButton[chip="true"] { border-radius: 8px; padding: 3px 12px; background: %(surf2)s; }
+QPushButton[chip="true"] { border-radius: 15px; padding: 3px 12px; background: %(surf2)s; }
 QPushButton[chip="true"][on="true"] { border-color: %(accent)s; background: %(sel_row)s; color: %(text)s; }
 QPushButton[toggle="true"]:checked { border-color: %(accent)s; background: %(sel_row)s; font-weight: 600; }
 QPushButton[seg="true"] { border: none; border-radius: 6px; padding: 3px 10px; color: %(muted)s; }
-QPushButton[seg="true"]:checked { background: %(card)s; color: %(text)s; font-weight: 600; }
-QFrame[segbox="true"] { background: %(field)s; border: 1px solid %(border)s; border-radius: 8px; }
+QPushButton[seg="true"]:checked { background: %(rail_active_bg)s; color: %(text)s; font-weight: 600; }
+QFrame[segbox="true"] { background: %(field)s; border: 1px solid %(border)s; border-radius: 9px; }
+QFrame[segbox="true"] QPushButton[toggle="true"] { border: none; border-radius: 7px; }
+QFrame[segbox="true"] QPushButton[toggle="true"]:checked { background: %(sel_row)s; }
 
 /* ---------- inputs ---------- */
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit, QPlainTextEdit, QTextEdit {
@@ -154,7 +174,7 @@ QCheckBox::indicator, QRadioButton::indicator { width: 14px; height: 14px; }
 QTableView { background: %(card)s; alternate-background-color: %(row_b)s; color: %(text)s;
              gridline-color: %(grid)s; border: none; selection-background-color: %(sel_row)s;
              selection-color: %(text)s; }
-QHeaderView::section { background: %(card)s; color: %(text)s; border: none;
+QHeaderView::section { background: %(card)s; color: %(muted)s; border: none;
                        border-bottom: 1px solid %(border)s; padding: 8px 8px; font-weight: 600; }
 QTableCornerButton::section { background: %(card)s; border: none; }
 QHeaderView { background: %(card)s; }

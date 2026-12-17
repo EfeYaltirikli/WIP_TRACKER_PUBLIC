@@ -48,7 +48,9 @@ from wip_core import (ALL, export_leadtime_to_excel, format_wf_hours, lead_time_
 from qt_widgets import (ctx, ModuleCard, Card, Splitter, DataTable, FilterBar, Toggle, Seg, FlowLayout,
                         label, button, hbox, autofit_columns, KpiInline, ModuleGrid, page_layout,
                         page_head, export_button, ZoomControl, serial_menu, NoWheelCombo,
-                        analyses_export_dialog, analyses_import_dialog)
+                        analyses_export_dialog, analyses_import_dialog, MetricBox, table_spec,
+                        export_tables, export_view_dialog, plain_text)
+from PySide6.QtWidgets import QFrame as _QFrame
 from qt_theme import FONT
 
 # lead blue, cutting green, queue yellow - one set per theme
@@ -1051,18 +1053,17 @@ class Page(QWidget):
 
         self.bar = FilterBar(week_start_fn=lambda: ctx.db.week_start("waterfall"),
                              part_multi=False, with_machines=True,
-                             machine_scope_fn=self.machine_scope)
+                             machine_scope_fn=self.machine_scope, options_fold=True)
         self.bar.remember("leadtime")
         self.bar.changed.connect(self.schedule)
         self.bar.eng_grp_changed.connect(self.cascade)
         outer.addWidget(self.bar)
 
-        # ---- view / options: one row ----
-        opts = QWidget()
-        of = FlowLayout(opts, 8)
+        # ---- view / options: 2.7 (C1) folded behind the filter bar's Options ----
+        add = self.bar.add_option
         self.unit = Seg([("Days", "days"), ("Hours", "hours")], "days")
         self.unit.changed.connect(lambda _v: self.schedule())
-        of.addWidget(hbox(label("Show", muted=True), self.unit, spacing=8))
+        add(hbox(label("Show", muted=True), self.unit, spacing=8))
         try:
             mode = ctx.prefs.get("lt_date_mode", "ops")
         except Exception:
@@ -1070,48 +1071,62 @@ class Page(QWidget):
         self.mode = Seg(DATE_MODES, mode if mode in ("ops", "serial", "sold") else "ops")
         self.mode.setToolTip(MODE_TIP)
         self.mode.changed.connect(self._mode_changed)
-        of.addWidget(hbox(label("Date filter", muted=True), self.mode, spacing=8))
+        add(hbox(label("Date filter", muted=True), self.mode, spacing=8))
         self.t_noclean = Toggle("Remove clean ops", checked=True, slot=self.schedule)
         self.t_dedupe = Toggle("One entry per op", checked=True, slot=self.schedule)
-        of.addWidget(self.t_noclean)
-        of.addWidget(self.t_dedupe)
-        outer.addWidget(opts)
+        add(self.t_noclean)
+        add(self.t_dedupe)
 
-        # ---- the whole route, in the title row ----
-        self.k_lead = KpiInline("LEAD", None, compact=True)
-        self.k_cut = KpiInline("OP. TIME", None, compact=True)
-        self.k_queue = KpiInline("QUEUE", None, compact=True)
-        self.k_eff = KpiInline("FLOW EFF.", None, compact=True)
+        # ---- 2.7 (C1): the whole route as the page's summary numbers ----
+        self.k_lead = MetricBox("LEAD")
+        self.k_cut = MetricBox("OP. TIME")
+        self.k_queue = MetricBox("QUEUE")
+        self.k_eff = MetricBox("FLOW EFF.")
+        self.k_ser = MetricBox("SERIALS")
         self.info_lbl = label("", muted=True)
-        head.addSpacing(24)
-        for k in (self.k_lead, self.k_cut, self.k_queue, self.k_eff):
-            head.addWidget(k)
-        head.addSpacing(8)
-        head.addWidget(self.info_lbl)
-        head.addStretch(1)
-        head.addWidget(export_button(self.do_export))
 
-        # ---- MODULES: each one on / off, and the zoom ----
-        trow = QHBoxLayout()
-        trow.setSpacing(8)
-        trow.addWidget(label("MODULES", section=True))
+        # ---- the modules: a switch group in the title row ----
         self.t_steps = Toggle("Steps", checked=True, slot=self.rebuild_panels)
         self.t_groups = Toggle("Operation groups", checked=True, slot=self.rebuild_panels)
         self.t_prof = Toggle("Route profile", checked=True, slot=self.rebuild_panels)
         self.t_ser = Toggle("Serials", checked=True, slot=self.rebuild_panels)
         self.t_std = Toggle("Actual / standard", checked=False, slot=self.rebuild_panels)
-        for t in (self.t_steps, self.t_groups, self.t_prof, self.t_ser, self.t_std):
-            trow.addWidget(t)
-        trow.addStretch(1)
+        mods = _QFrame()
+        mods.setProperty("segbox", True)
+        ml = QHBoxLayout(mods)
+        ml.setContentsMargins(3, 3, 3, 3)
+        ml.setSpacing(2)
+        for t, short in ((self.t_steps, "Steps"), (self.t_groups, "Groups"),
+                         (self.t_prof, "Profile"), (self.t_ser, "Serials"),
+                         (self.t_std, "Actual / std")):
+            t.setToolTip(t.text().strip())
+            t.setText(Toggle.PAD + short)
+            ml.addWidget(t)
+        head.addWidget(mods)
+        exp = export_button(self.do_export)
+        exp.setToolTip("Full report, then every module as it is shown")
+        head.addWidget(exp)
+        mrow = QWidget()
+        mf = FlowLayout(mrow, 8)
+        for k in (self.k_lead, self.k_cut, self.k_queue, self.k_eff, self.k_ser):
+            k.setMinimumWidth(100)
+            mf.addWidget(k)
+        ib = QWidget()
+        ibl = QVBoxLayout(ib)
+        ibl.setContentsMargins(0, 0, 12, 0)
+        ibl.addStretch(1)
+        ibl.addWidget(self.info_lbl)
+        ib.setFixedHeight(self.k_lead.sizeHint().height())
+        mf.addWidget(ib)
         self.zoom = ZoomControl(lambda: [self.table, self.gtable, self.prof, self.serc,
                                          self.stable])
-        trow.addWidget(self.zoom)
-        outer.addLayout(trow)
+        mf.addWidget(self.zoom)
+        outer.addWidget(mrow)
 
         # ---- the tables: steps | operation groups ----
         self.grid = ModuleGrid()
         outer.addWidget(self.grid)
-        self.steps = ModuleCard("Steps", "", on_export=self.do_export)
+        self.steps = ModuleCard("Steps", "", on_export=self.export_steps_view)
         self.note = label("")
         self.note.setTextFormat(Qt.RichText)
         self.note.setWordWrap(True)
@@ -1128,7 +1143,7 @@ class Page(QWidget):
 
         self.gcard = ModuleCard("Operation groups",
                                 "named stretches of the route, over one or several parts",
-                                on_export=self.do_export)
+                                on_export=self.export_groups_view)
         self.set_cb = QComboBox()
         self.set_cb.setMinimumWidth(180)
         self.set_cb.currentIndexChanged.connect(self._set_picked)
@@ -1167,10 +1182,12 @@ class Page(QWidget):
         self.grid.add(self.steps, wide=True, weight=3)
         self.grid.add(self.gcard, wide=True, weight=3)
 
-        # ---- the charts under them: route profile | serials ----
+        # ---- the charts under them: 2.7 (C1) each across the page ----
         self.grid2 = ModuleGrid()
         outer.addWidget(self.grid2)
-        self.pcard = ModuleCard("Route profile", "per operation")
+        self.grid2b = ModuleGrid()
+        outer.addWidget(self.grid2b)
+        self.pcard = ModuleCard("Route profile", "per operation", on_export=self.export_profile_view)
         self.leg1 = legend_dots()
         self.prof_by = Seg([("Operations", "ops"), ("Groups", "groups")], "ops")
         self.prof_by.setToolTip("Operations: a column per operation of the part.\n"
@@ -1184,7 +1201,7 @@ class Page(QWidget):
         self.pcard.content_lay.addWidget(self.prof)
         self.pcard.setMinimumWidth(420)
 
-        self.scard = ModuleCard("Serials", "")
+        self.scard = ModuleCard("Serials", "", on_export=self.export_serials_view)
         self.b_whole = button("Whole route", tip="Back from the picked step to the whole route",
                               slot=lambda: self.pick_step(None))
         self.b_whole.hide()
@@ -1204,14 +1221,15 @@ class Page(QWidget):
         self.scard.content_lay.addWidget(self.serc)
         self.scard.setMinimumWidth(420)
         self.grid2.add(self.pcard, wide=True, weight=3)
-        self.grid2.add(self.scard, wide=True, weight=3)
+        self.grid2b.add(self.scard, wide=True, weight=3)
 
         # ---- 2.4.0: the hours booked on each operation against its standard ----
         self.grid3 = ModuleGrid()
         outer.addWidget(self.grid3)
         self.stdcard = ModuleCard("Actual / standard",
                                   "average hours booked per operation, over the serials that "
-                                  "finished it, against the traveler's standard time")
+                                  "finished it, against the traveler's standard time",
+                                  on_export=self.export_std_view)
         self.stable = DataTable()
         self.stable.tiles = True
         self.stable.fit_width = True
@@ -1222,7 +1240,7 @@ class Page(QWidget):
         self.grid3.add(self.stdcard, wide=True, weight=3)
 
         self.flags = ((self.t_steps, self.steps, self.grid), (self.t_groups, self.gcard, self.grid),
-                      (self.t_prof, self.pcard, self.grid2), (self.t_ser, self.scard, self.grid2),
+                      (self.t_prof, self.pcard, self.grid2), (self.t_ser, self.scard, self.grid2b),
                       (self.t_std, self.stdcard, self.grid3))
         self.sel_step = None                 # index into data["steps"], None = whole route
         self.sel_group = None                # (group, sub, part) of the row on the chart
@@ -1231,6 +1249,7 @@ class Page(QWidget):
             c.setVisible(t_.isChecked())
         self.grid.relayout()
         self.grid2.relayout()
+        self.grid2b.relayout()
         self.grid3.relayout()
         self.paint_kpis()
 
@@ -1238,8 +1257,8 @@ class Page(QWidget):
     def paint_kpis(self):
         s = soft()
         for k, key in ((self.k_lead, "lead"), (self.k_cut, "cut"), (self.k_queue, "queue"),
-                       (self.k_eff, "cut")):
-            k.color = s[key]
+                       (self.k_eff, None), (self.k_ser, None)):
+            k.color_key = s[key] if key else None
             k.paint()
 
     def rebuild_panels(self):
@@ -1249,6 +1268,7 @@ class Page(QWidget):
             c.setVisible(t.isChecked())
         self.grid.relayout()
         self.grid2.relayout()
+        self.grid2b.relayout()
         self.grid3.relayout()
         self.schedule()
 
@@ -1527,6 +1547,8 @@ class Page(QWidget):
                                          date_mode=mode)
         self.last.update(groups=groups, set=name or "")
         self.show_groups(groups, unit, name)
+        if self.prof_by.get() == "groups" or self.sel_group is not None:
+            self.draw_charts()            # 2.7: the groups are in now (were drawn empty)
         ctx.status("%s   |   %s   |   %s"
                    % (self.last["part"] or "no part", lbl, mode_txt))
 
@@ -1537,7 +1559,7 @@ class Page(QWidget):
             self.table.clear()
             self.stable.clear()
             self.note.hide()
-            for k in (self.k_lead, self.k_cut, self.k_queue, self.k_eff):
+            for k in (self.k_lead, self.k_cut, self.k_queue, self.k_eff, self.k_ser):
                 k.set("-")
             self.steps.title_lbl.setText("Steps")
             self.steps.set_sub("pick a part" if not pk else "no traveler route / no data")
@@ -1609,6 +1631,7 @@ class Page(QWidget):
             tip = ""
         for k in (self.k_lead, self.k_cut, self.k_queue, self.k_eff):
             k.setToolTip(tip)
+        self.k_ser.setToolTip("serials seen in this selection")
         if whole is None and eff is None:
             for k in (self.k_lead, self.k_cut, self.k_queue, self.k_eff):
                 k.set("-")
@@ -1618,6 +1641,7 @@ class Page(QWidget):
             self.note.show()
         else:
             self.note.hide()
+        self.k_ser.set(data["n_serials"])
         self.steps.title_lbl.setText("Steps · %s" % self.last["part"])
         self.steps.set_sub("%d serials · each step from the operation above it"
                            % data["n_serials"])
@@ -1927,6 +1951,112 @@ class Page(QWidget):
             self.gnote.hide()
 
     # ---------------------------------------------------------------
+    # 2.7 (C1): every module to Excel as it is shown
+    def _note(self):
+        mode_txt = dict((v, t) for t, v in DATE_MODES)[self.mode.get()]
+        return "%s  |  %s  |  %s  |  %s" % (self.last["part"] or "no part", self.last["label"],
+                                            mode_txt.lower(), self.unit.get())
+
+    def _base(self):
+        return str(self.last["part"] or self.last["set"] or "groups")
+
+    def steps_spec(self):
+        if not self.table.rows:
+            return None
+        sp = table_spec(self.table, self.steps.title_lbl.text().upper(), self._note(),
+                        plain_text(self.note.text()) if not self.note.isHidden() else "")
+        sp["numeric"] = list(range(2, len(sp["columns"])))
+        # "100% *" (overlapping steps) as the number; the mark goes in the note
+        star = False
+        for r in sp["rows"]:
+            for i, v in enumerate(r):
+                if isinstance(v, str) and v.endswith(" *"):
+                    r[i] = v[:-2]
+                    star = True
+        if star:
+            sp["footer"] = (sp["footer"] + "   " if sp["footer"] else "") + \
+                "FLOW EFFICIENCY 100% on an overlapping step: counted as all operation time"
+        return sp
+
+    def groups_spec(self):
+        if not self.gtable.rows:
+            return None
+        sp = table_spec(self.gtable, "OPERATION GROUPS · %s" % (self.last["set"] or "-"),
+                        self._note(), self.gnote.text() if not self.gnote.isHidden() else "")
+        sp["numeric"] = list(range(3, len(sp["columns"])))
+        return sp
+
+    def std_spec(self):
+        if not self.stable.rows:
+            return None
+        sp = table_spec(self.stable, "ACTUAL / STANDARD", self._note(), self.stdcard.sub_lbl.text()
+                        if hasattr(self.stdcard, "sub_lbl") else "")
+        sp["numeric"] = list(range(2, len(sp["columns"])))
+        return sp
+
+    def chart_spec(self, chart, title, first_col, note=""):
+        """A column chart's numbers (in the unit shown) and the chart itself."""
+        items = [it for it in chart.items]
+        if not items:
+            return None
+        unit = chart.unit
+        u = "d" if unit == "days" else "h"
+        num = lambda v: float(format_wf_hours(v or 0.0, unit) or 0)
+        has_rw = any((it.get("rw") or 0) or (it.get("rwq") or 0) for it in items)
+        cols = [first_col, "OP. TIME (%s)" % u, "QUEUE (%s)" % u]
+        if has_rw:
+            cols += ["RW QUEUE (%s)" % u, "RW TIME (%s)" % u]
+        cols += ["LEAD (%s)" % u, "AVG (%s)" % u]
+        rows = []
+        for it in items:
+            r = [str(it["label"]), num(it["cut"]), num(it["queue"])]
+            if has_rw:
+                r += [num(it.get("rwq")), num(it.get("rw"))]
+            r += [num(it["cut"] + it["queue"] + it.get("rw", 0.0) + it.get("rwq", 0.0)),
+                  num(chart.avg) if chart.avg is not None else None]
+            rows.append(r)
+        s_ = soft()
+        series = [(1, s_["cut"]), (2, s_["queue"])]
+        if has_rw:
+            series += [(3, RWQ_COLOR), (4, RW_COLOR)]
+        return dict(title=title, note=note or self._note(), footer="", columns=cols,
+                    widths=[110] + [90] * (len(cols) - 1), rows=rows,
+                    row_bg=["a" if i % 2 == 0 else "b" for i in range(len(rows))],
+                    row_bold=[], groups=[], merge_cols=[], cell_span={}, cell_bg={}, plain=set(),
+                    numeric=list(range(1, len(cols))), num_format="0.00",
+                    chart=dict(title=title, cats=0, series=series, y_title=u,
+                               line=(len(cols) - 1, s_["lead"]) if chart.avg is not None else None))
+
+    def profile_spec(self):
+        by_groups = self.prof_by.get() == "groups"
+        return self.chart_spec(self.prof, "ROUTE PROFILE · %s" % (
+            ("groups · " + (self.last["set"] or "-")) if by_groups else self.last["part"]),
+            "GROUP" if by_groups else "OP")
+
+    def serials_spec(self):
+        t = self.scard.title_lbl.text()
+        return self.chart_spec(self.serc, t.upper(), "SERIAL",
+                               "%s  |  %s" % (self._note(), self.scard.sub_lbl.text()
+                                              if hasattr(self.scard, "sub_lbl") else ""))
+
+    def _export_one(self, name, sheet, fn):
+        export_view_dialog(self, "LeadTime_%s_%s" % (name, self._base()), lambda: [(sheet, fn())])
+
+    def export_steps_view(self):
+        self._export_one("Steps", "STEPS AS SHOWN", self.steps_spec)
+
+    def export_groups_view(self):
+        self._export_one("Groups", "GROUPS AS SHOWN", self.groups_spec)
+
+    def export_profile_view(self):
+        self._export_one("Route_profile", "ROUTE PROFILE", self.profile_spec)
+
+    def export_serials_view(self):
+        self._export_one("Serials", "SERIALS CHART", self.serials_spec)
+
+    def export_std_view(self):
+        self._export_one("Actual_std", "ACTUAL VS STANDARD", self.std_spec)
+
     def do_export(self):
         data, groups = self.last["data"], self.last["groups"]
         if not data and not groups:
@@ -1942,6 +2072,19 @@ class Page(QWidget):
             export_leadtime_to_excel(path, self.last["part"] or "-", self.last["label"], data,
                                      unit=self.unit.get(), groups=groups,
                                      group_set=self.last["set"])
+            # 2.7 (C1): then every open module as it is shown (charts included)
+            extra = []
+            for t, c, name, fn in ((self.t_steps, self.steps, "STEPS AS SHOWN", self.steps_spec),
+                                   (self.t_groups, self.gcard, "GROUPS AS SHOWN", self.groups_spec),
+                                   (self.t_prof, self.pcard, "ROUTE PROFILE", self.profile_spec),
+                                   (self.t_ser, self.scard, "SERIALS CHART", self.serials_spec),
+                                   (self.t_std, self.stdcard, "ACTUAL VS STANDARD", self.std_spec)):
+                if t.isChecked() or c.detached:
+                    sp = fn()
+                    if sp and sp.get("rows"):
+                        extra.append((name, sp))
+            if extra:
+                export_tables(path, extra, append=True)
         except Exception as e:
             QMessageBox.critical(self, "Export failed", "%s\n\n%s" % (e, traceback.format_exc()))
             return

@@ -30,7 +30,8 @@ from wip_core import (ALL, allowed_part_keys, capacity_of_items, live_positions,
                       split_step, step_key, WORDS, short_part, time_mode_to_date_range,
                       work_centers_by_group, save_prefs)
 from qt_widgets import (ctx, LazyRefresh, Splitter, Card, DataTable, FilterBar, Toggle, Seg, label, button, hbox,
-                        IconButton, page_head, autofit_columns)
+                        IconButton, page_head, autofit_columns, export_button, table_spec,
+                        export_view_dialog)
 from qt_theme import FONT
 import wip_layout_assets as LA
 
@@ -636,10 +637,14 @@ class Page(QWidget):
         outer.setSpacing(12)
         self.mode_seg = Seg([("Live", "live"), ("Edit plan", "edit")], "live")
         self.mode_seg.changed.connect(self.set_mode)
+        # 2.7 (C1): the floor as it is shown, to Excel
+        exp = export_button(self.export_live)
+        exp.setToolTip("The floor now: every machine / area, every part on the floor, "
+                       "the picked machine's list and a picture of the plan")
         page_head(outer, "B1000 Live", "Where each part is on the floor right now",
-                  self.mode_seg, button("Fit", slot=self.fit))
+                  self.mode_seg, button("Fit", slot=self.fit), exp)
         self.bar = FilterBar(week_start_fn=lambda: ctx.db.week_start("b1000"), part_multi=True,
-                             with_serial=False, wip_label="Only WIP")
+                             with_serial=False, wip_label="Only WIP", options_fold=True)
         self.bar.wip.setChecked(True)
         self.bar.remember("b1000")          # 2.1.1: last filters per account
         self.bar.changed.connect(self.schedule)
@@ -910,22 +915,7 @@ class Page(QWidget):
                 vl.setStyleSheet("font-weight: 700;")
                 gl.addWidget(vl, r, 1)
             top_lay.addWidget(gw)
-            found = []
-            for i in sel:
-                found.extend(live.get(self.bucket_key(items[i]), []))
-            run = [q for q in found if q["running"] and not q["stalled"]]
-            rest = [q for q in found if q not in run]
-            if it["kind"] == "machine":
-                # v75: the parts waiting for THIS machine's group sit in a
-                # waiting area, not on the machine - list them here too
-                want = {norm_text(g) for g in (it.get("groups") or [])} or \
-                    ({norm_text(comp.get(wc, ("", ""))[1])} if wc else set())
-                want.discard("")
-                have = {q["serial_key"] for q in found}
-                rest += [q for q in self.state.get("pos", [])
-                         if not q["running"] and q["serial_key"] not in have
-                         and norm_text(q.get("next_group") or "") in want]
-            rest.sort(key=lambda q: -(q["days"] or 0))
+            run, rest = self.picked_lists(sel, comp)
             if it["kind"] == "machine" or run:
                 top_lay.addWidget(self._sec("On the machine"))
                 if not run:
@@ -1221,6 +1211,152 @@ class Page(QWidget):
             self.here.clear()
         if self.state["mode"] == "live":
             self.paint_live_panel()
+
+    # =================================================================
+    #  2.7 (C1): Excel - the floor as it is shown
+    # =================================================================
+    @staticmethod
+    def state_text(q):
+        """The STATE word the machine lists show."""
+        if q["std_hour"] is None:
+            return "%s d" % q["days"] if q["days"] is not None else ""
+        if q["running"]:
+            return WORDS["processing"]
+        if q.get("queued"):
+            return WORDS["queued"]
+        if q["stalled"]:
+            return "%s %sd" % (WORDS["idle"], q["days"] or 0)
+        return "%s %sd" % (WORDS["waiting"], q["days"] or 0)
+
+    def _note(self):
+        f = self.current_filters()
+        return "%s  |  %s  |  %s" % (self.bar.time_label(f),
+                                     "only WIP" if self.bar.wip.isChecked() else "WIP and sold",
+                                     datetime.datetime.now().strftime("%d.%m.%Y %H:%M"))
+
+    def picked_lists(self, sel, comp=None):
+        """(on the machine, waiting for it) of the picked item(s) - the
+        panel's two lists; the PICKED MACHINE sheet uses the same."""
+        items, live = self.state["items"], self.state["live"]
+        comp = ctx.db.comp_map() if comp is None else comp
+        it = items[sel[0]]
+        wc = (it.get("wc_code") or "").strip()
+        found = []
+        for i in sel:
+            found.extend(live.get(self.bucket_key(items[i]), []))
+        run = [q for q in found if q["running"] and not q["stalled"]]
+        rest = [q for q in found if q not in run]
+        if it["kind"] == "machine":
+            # v75: the parts waiting for THIS machine's group sit in a
+            # waiting area, not on the machine - list them here too
+            want = {norm_text(g) for g in (it.get("groups") or [])} or \
+                ({norm_text(comp.get(wc, ("", ""))[1])} if wc else set())
+            want.discard("")
+            have = {q["serial_key"] for q in found}
+            rest += [q for q in self.state.get("pos", [])
+                     if not q["running"] and q["serial_key"] not in have
+                     and norm_text(q.get("next_group") or "") in want]
+        rest.sort(key=lambda q: -(q["days"] or 0))
+        return run, rest
+
+    @staticmethod
+    def _spec(title, note, cols, rows, numeric=()):
+        return dict(title=title, note=note, footer="", columns=[c[0] for c in cols],
+                    widths=[c[1] for c in cols], rows=rows,
+                    row_bg=["a" if i % 2 == 0 else "b" for i in range(len(rows))], row_bold=[],
+                    groups=[], merge_cols=[], cell_span={}, cell_bg={}, plain=set(),
+                    numeric=list(numeric))
+
+    def floor_specs(self):
+        items, live = self.state["items"], self.state["live"]
+        where = {}
+        mrows = []
+        for it in items:
+            if it["kind"] not in ("machine", "zone"):
+                continue
+            bk = self.bucket_key(it)
+            name = it.get("label") or it["kind"].title()
+            if bk:
+                where.setdefault(bk, name)
+            qs = live.get(bk, []) if bk else []
+            run = [q for q in qs if q["running"] and not q["stalled"]]
+            rest = [q for q in qs if q not in run]
+            longest = max([q["days"] or 0 for q in rest] or [0])
+            mrows.append([name, "MACHINE" if it["kind"] == "machine" else "AREA",
+                          (it.get("wc_code") or "").strip(), len(run), len(rest),
+                          longest if rest else "", ", ".join(str(q["serial"]) for q in run)])
+        mcols = [("MACHINE / AREA", 180), ("KIND", 80), ("WORK CENTRE", 100),
+                 ("ON THE MACHINE", 110), ("WAITING HERE", 110), ("LONGEST WAIT (days)", 130),
+                 ("SERIALS ON IT", 240)]
+        def part_row(q, place):
+            return [q["serial"], short_part(q["material"]), str(q["last_op"]), place,
+                    self.state_text(q),
+                    ("%.1f / %.1f" % (q["booked"], q["std_hour"])) if q["std_hour"] is not None else "",
+                    round(q["remaining"], 1) if q["remaining"] else "",
+                    q["eta"].strftime("%d.%m.%Y %H:%M") if q["eta"] else "",
+                    q["days"] if q["days"] is not None else ""]
+        prow = []
+        # only what stands on the plan (a work centre with no machine drawn
+        # is not on it)
+        for bk, qs in sorted(((k, v) for k, v in live.items() if k in where),
+                             key=lambda kv: where[kv[0]]):
+            for q in qs:
+                prow.append(part_row(q, where[bk]))
+        pcols = [("SERIAL", 100), ("PART", 100), ("OP", 60), ("WHERE", 180), ("STATE", 110),
+                 ("BOOKED / STD (h)", 120), ("LEFT (h)", 80), ("OFF AT", 120), ("DAYS HERE", 80)]
+        note = self._note()
+        out = [("FLOOR AS SHOWN", self._spec("B1000 LIVE - MACHINES AND AREAS ON THE PLAN", note,
+                                             mcols, mrows, numeric=(3, 4, 5))),
+               ("PARTS ON THE FLOOR", self._spec("B1000 LIVE - EVERY PART ON THE PLAN", note,
+                                                 pcols, prow, numeric=(6, 8)))]
+        sel = sorted(self.state.get("sel") or [])
+        if sel and items[sel[0]]["kind"] in ("machine", "zone"):
+            # what the machine panel lists: on it, then waiting for it
+            run, rest = self.picked_lists(sel)
+            wait_name = ("Waiting for this machine" if items[sel[0]]["kind"] == "machine"
+                         else "In this area")
+            rows = [part_row(q, "On the machine") for q in run] + \
+                [part_row(q, wait_name) for q in rest]
+            if rows:
+                cols = list(pcols)
+                cols[3] = ("HERE", 180)
+                out.append(("PICKED MACHINE", self._spec(
+                    "B1000 LIVE - %s" % self.livep.title_lbl.text(), note, cols, rows,
+                    numeric=(6, 8))))
+        return out
+
+    def export_live(self):
+        if not self.state["items"]:
+            QMessageBox.warning(self, "Nothing to export", "There is no floor plan yet.")
+            return
+        p = export_view_dialog(self, "B1000_live_%s" % datetime.date.today().isoformat(),
+                               self.floor_specs)
+        if p:
+            self._add_plan_picture(p)
+
+    def _add_plan_picture(self, path):
+        """The plan as it is drawn, as a picture on its own sheet (needs
+        Pillow - without it the sheets above are written all the same)."""
+        try:
+            import tempfile
+            import openpyxl
+            from openpyxl.drawing.image import Image as XLImage
+            from PIL import Image as _pil      # noqa: F401  (so PyInstaller packs Pillow)
+            png = os.path.join(tempfile.gettempdir(), "wip_b1000_plan.png")
+            self.view.grab().save(png)
+            wb = openpyxl.load_workbook(path)
+            ws = wb.create_sheet("PLAN PICTURE")
+            ws["A1"] = "B1000 LIVE - THE PLAN AS SHOWN  (%s)" % self._note()
+            img = XLImage(png)
+            ws.add_image(img, "A3")
+            wb.save(path)
+            try:
+                os.remove(png)
+            except OSError:
+                pass
+        except Exception as e:
+            # the sheets are written; say why the picture is not there
+            ctx.status("Exported without the plan picture (%s)" % e)
 
     # =================================================================
     #  editing

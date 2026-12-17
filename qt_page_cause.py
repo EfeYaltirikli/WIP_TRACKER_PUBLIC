@@ -13,13 +13,15 @@ import re
 import traceback
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QWidget, QHBoxLayout, QMessageBox, QFileDialog
+from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QMessageBox, QFileDialog, QFrame,
+                               QLabel, QSizePolicy)
 
 from wip_core import (ALL, UNKNOWN, all_parts_totals, export_cause_to_excel,
                       fmt_hour, run_analysis_cached, unit_key)
 from qt_widgets import (ctx, Splitter, ModuleCard, DataTable, FilterBar, Toggle, label, ZoomControl,
                         MetricBox, heat_color, BarList, ModuleGrid, page_layout, page_head,
-                        export_button)
+                        export_button, export_tables, export_view_dialog, OpList, AreaChart,
+                        Seg, weekly_series, fmt_num, mix)
 from qt_page_analysis import part_tag
 
 OVERALL_COLS = [("CAUSE OP", 90), ("CAUSE OP DESCRIPTION", 220), ("REJECTED PARTS", 100),
@@ -43,8 +45,27 @@ class Page(QWidget):
         self.timer.timeout.connect(self.refresh)
 
         outer = page_layout(self)
-        page_head(outer, "Cause Op Analysis", "Where rework comes from",
-                  export_button(self.do_export))
+        # 2.7 (C1): the modules as a switch group in the title row
+        self.t_overall = Toggle("Overall cause op share", checked=True, slot=self.rebuild_panels)
+        # 2.1.3: every module open on arrival - switch off what is not wanted
+        self.t_detail = Toggle("Per part / per reject op", checked=True, slot=self.rebuild_panels)
+        self.t_wc = Toggle("By rework work centre", checked=True, slot=self.rebuild_panels)
+        # short names in the title row (the full name is the tooltip) - the
+        # long ones made the row too wide for a 1280 px window
+        for t, short in ((self.t_overall, "Overall"), (self.t_detail, "Per part"),
+                         (self.t_wc, "Work centre")):
+            t.setToolTip(t.text().strip())
+            t.setText(Toggle.PAD + short)
+        mods = QFrame()
+        mods.setProperty("segbox", True)
+        ml = QHBoxLayout(mods)
+        ml.setContentsMargins(3, 3, 3, 3)
+        ml.setSpacing(2)
+        for t in (self.t_overall, self.t_detail, self.t_wc):
+            ml.addWidget(t)
+        exp = export_button(self.do_export)
+        exp.setToolTip("Full report: summary, overall, per part (list and as shown), work centres")
+        page_head(outer, "Cause Op Analysis", "Where rework comes from", mods, exp)
 
         self.bar = FilterBar(week_start_fn=lambda: ctx.db.week_start("cause"), part_multi=True,
                              with_machines=True,
@@ -63,38 +84,46 @@ class Page(QWidget):
         mrow = QHBoxLayout()
         mrow.setSpacing(10)
         for m in (self.m_parts, self.m_hours, self.m_all_parts, self.m_all_hours):
-            m.setMinimumWidth(190)
+            m.setMinimumWidth(150)
             mrow.addWidget(m)
         mrow.addWidget(self.when_lbl)
         mrow.addStretch(1)
+        self.zoom = ZoomControl(lambda: [self.detail_t, self.overall_t, self.wc_t])
+        mrow.addWidget(self.zoom)
         outer.addLayout(mrow)
 
-        trow = QHBoxLayout()
-        trow.setSpacing(8)
-        trow.addWidget(label("MODULES", section=True))
-        self.t_overall = Toggle("Overall cause op share", checked=True, slot=self.rebuild_panels)
-        # 2.1.3: every module open on arrival - switch off what is not wanted
-        self.t_detail = Toggle("Per part / per reject op", checked=True, slot=self.rebuild_panels)
-        self.t_wc = Toggle("By rework work centre", checked=True, slot=self.rebuild_panels)
-        for t in (self.t_overall, self.t_detail, self.t_wc):
-            trow.addWidget(t)
-        trow.addStretch(1)
-        self.zoom = ZoomControl(lambda: [self.detail_t, self.overall_t, self.wc_t])
-        trow.addWidget(self.zoom)
-        outer.addLayout(trow)
 
         self.grid = ModuleGrid()
         outer.addWidget(self.grid)
-        self.overall = ModuleCard("Overall cause op share", "", on_export=self.do_export)
-        self.detail = ModuleCard("Per part / per reject op", "RW hours", on_export=self.do_export)
-        self.wc = ModuleCard("By rework work centre", "", on_export=self.do_export)
-        self.overall_t = BarList(bold_code=True)
+        self.overall = ModuleCard("Overall cause op share", "", on_export=self.export_overall_view)
+        self.detail = ModuleCard("Per part / per reject op", "RW hours", on_export=self.export_detail_view)
+        self.wc = ModuleCard("By rework work centre", "", on_export=self.export_wc_view)
+        # 2.7 (C1): the cause ops as a list (trend line + hours) and the op
+        # picked read at its right: hours, share, weekly chart, where the
+        # rework was done - the same totals as before, nothing new counted
+        self.overall_t = OpList()
+        self.overall_t.picked.connect(self.pick_op)
+        self.sel_op = None
+        self.overall_box = QWidget()
+        ob = QHBoxLayout(self.overall_box)
+        ob.setContentsMargins(0, 0, 0, 0)
+        ob.setSpacing(22)
+        lw = QWidget()
+        lw.setMinimumWidth(300)
+        lw.setMaximumWidth(400)
+        ll = QVBoxLayout(lw)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.addWidget(self.overall_t)
+        ll.addStretch(1)
+        ob.addWidget(lw, 2)
+        self.op_view = self.build_op_view()
+        ob.addWidget(self.op_view, 5)
         self.wc_t = BarList(bold_pct=True)
         self.detail_t = DataTable()
         self.detail_t.tiles = True
         self.detail_t.fit_rows(14)
         self.detail_t.view.horizontalHeader().setStretchLastSection(False)
-        for card, t in ((self.overall, self.overall_t), (self.detail, self.detail_t),
+        for card, t in ((self.overall, self.overall_box), (self.detail, self.detail_t),
                         (self.wc, self.wc_t)):
             card.content_lay.addWidget(t)
             card.content_lay.addStretch(1)
@@ -102,7 +131,14 @@ class Page(QWidget):
         # the work centre list under them; a closed module gives its room
         # to the others
         self.rows2 = []
-        for cards, ks in (((self.overall, self.detail), (2, 3)), ((self.wc,), (1,))):
+        # 2.7 (C1): the overall list + its chart on the first row, per part
+        # and the work centres beside each other under it (one stack: the
+        # grid itself lays its modules side by side)
+        self.stack = QWidget()
+        stl = QVBoxLayout(self.stack)
+        stl.setContentsMargins(0, 0, 0, 0)
+        stl.setSpacing(14)
+        for cards, ks in (((self.overall,), (1,)), ((self.detail, self.wc), (3, 2))):
             sp = Splitter(Qt.Horizontal)
             sp.setChildrenCollapsible(False)
             sp.setHandleWidth(10)
@@ -110,9 +146,15 @@ class Page(QWidget):
                 sp.addWidget(c)
                 sp.setStretchFactor(i, k)
                 c.setMinimumWidth(320)
-            self.grid.add(sp, wide=True)
-            sp.show()
+            # 2.7: the row needs room for each of its cards (the grid only
+            # knew 320 px and the two cards were drawn over each other)
+            self._fit_row(sp, cards)
+            stl.addWidget(sp)
             self.rows2.append((sp, cards))
+        stl.addStretch(1)
+        self.overall.setMinimumWidth(640)        # the list and its chart
+        self.grid.add(self.stack, wide=True)
+        self.stack.show()
         for t, c in ((self.t_overall, self.overall), (self.t_detail, self.detail),
                      (self.t_wc, self.wc)):
             c.setVisible(t.isChecked())
@@ -151,9 +193,19 @@ class Page(QWidget):
                      "workcenter": by_wc}
         return self._agg
 
+    @staticmethod
+    def _fit_row(sp, cards):
+        """2.7: a row needs room for each of its shown cards (the grid only
+        knew 320 px and two cards were drawn over each other)."""
+        shown = [c for c in cards if not c.isHidden()] or list(cards[:1])
+        sp.setMinimumWidth(sum(max(320, c.minimumWidth()) for c in shown) + (len(shown) - 1) * 10)
+
     def show_rows(self):
         for sp, cards in self.rows2:
             sp.setVisible(not all(c.isHidden() for c in cards))
+            self._fit_row(sp, cards)
+        self.stack.setMinimumWidth(max([sp.minimumWidth() for sp, _c in self.rows2
+                                        if not sp.isHidden()] or [0]))
 
     def rebuild_panels(self):
         for t, c in self.flags:
@@ -201,6 +253,8 @@ class Page(QWidget):
         if ctx.db.counts()["rw"] == 0:
             for t in (self.overall_t, self.detail_t, self.wc_t):
                 t.clear()
+            self.sel_op, self._op_tot = None, {}
+            self.paint_op()
             return
         f = self.bar.analysis_filters("cause")
         res = run_analysis_cached(ctx.db, f)
@@ -223,24 +277,7 @@ class Page(QWidget):
         self.overall.set_sub("%s h" % fmt_hour(gh))
         if self.t_overall.isChecked() or self.overall.detached:
             top = sorted(totals.items(), key=lambda kv: -kv[1]["hour"])
-            items = []
-            top_h = top[0][1]["hour"] if top else 1.0
-            for ck, e in top[:12]:
-                frac = (e["hour"] / gh) if gh else 0.0
-                # bars against the biggest op; "Other" fills its row (CA1)
-                items.append(("%s %s" % (ck[0], ck[1]), e["hour"] / (top_h * 1.05) if top_h else 0.0,
-                    "%s h · %.0f%%" % (fmt_hour(e["hour"]), frac * 100),
-                    "%s parts (%.1f%% of parts)" % (len(e["units"]),
-                                                    (len(e["units"]) / gp * 100.0) if gp else 0.0),
-                    heat_color(e["hour"] / top_h if top_h else 0.0)))
-            rest = top[12:]
-            if rest:
-                rh = sum(e["hour"] for _ck, e in rest)
-                frac = (rh / gh) if gh else 0.0
-                items.append(("Other %d ops" % len(rest), 1.0,
-                              "%s h · %.0f%%" % (fmt_hour(rh), frac * 100), "",
-                              ctx.TH["muted"]))
-            self.overall_t.set_items(items)
+            self.fill_op_list(top, gh, gp, res["records"])
         wrows = []
         for desc, e in sorted(agg["workcenter"].items(), key=lambda kv: -kv[1]["hour"]):
             wrows.append([desc, str(len(e["units"])),
@@ -274,49 +311,266 @@ class Page(QWidget):
         self.last["detail"] = rows
         if self.t_detail.isChecked() or self.detail.detached:
             # part x reject op, RW hours in each tile; hover for the causes
-            ops = {}
-            for part_no, rejs in by_part.items():
-                for rk, rej in rejs.items():
-                    ops[rk[0]] = ops.get(rk[0], 0.0) + rej["hour"]
-            op_list = sorted(ops, key=lambda o: -ops[o])[:24]
-            op_list.sort(key=lambda o: (len(str(o)), str(o)))
-            cols = [("PART", 120)] + [(str(o), 52) for o in op_list]
-            drows, dbg, dfg, tips, plain = [], {}, {}, {}, set()
-            hmax = max([rej["hour"] for rejs in by_part.values() for rej in rejs.values()] or [1.0])
-            for ri, part_no in enumerate(sorted(by_part)):
-                line = [part_no]
-                cells = {rk[0]: (rk, rej) for rk, rej in by_part[part_no].items()}
-                for ci, o in enumerate(op_list, start=1):
-                    if o in cells:
-                        rk, rej = cells[o]
-                        line.append(fmt_hour(rej["hour"]))
-                        dbg[(ri, ci)] = heat_color(rej["hour"] / hmax if hmax else 0)
-                        dfg[(ri, ci)] = "#FFFFFF"
-                        causes = sorted(rej["causes"].items(), key=lambda kv: -kv[1]["hour"])
-                        tips[(ri, ci)] = "%s  ·  reject op %s %s\n" % (part_no, rk[0], rk[1]) + "\n".join(
-                            "cause %s %s: %s h (%.0f%%)" % (ck[0], ck[1], fmt_hour(c["hour"]),
-                                                          (c["hour"] / rej["hour"] * 100.0)
-                                                          if rej["hour"] else 0.0)
-                            for ck, c in causes[:8])
-                    else:
-                        line.append("")
-                        plain.add((ri, ci))
-                drows.append(line)
-            # v69 (CA1): a TOTAL row - each reject op over all parts
-            drows.append(["TOTAL"] + [fmt_hour(sum(by_part[pn][rk]["hour"] for pn in by_part
-                                                   for rk in by_part[pn] if rk[0] == o))
-                                      for o in op_list])
-            bgs = ["a"] * (len(drows) - 1) + ["sub"]
+            cols, drows, bgs, dbg, dfg, tips, plain, n_ops = self.matrix(by_part)
             self.detail_t.set_data(cols, drows, bgs, [False] * (len(drows) - 1) + [True],
                                    frozen=1, cell_bg=dbg,
                                    cell_fg=dfg, plain_cells=plain,
-                                   align=["w"] + ["center"] * len(op_list), vertical_head=False)
+                                   align=["w"] + ["center"] * (len(cols) - 1), vertical_head=False)
             self.detail_t.cell_tip = tips
             self.detail.set_sub("RW hours · reject ops across, hover a tile for its causes"
-                                + ("  (24 biggest ops)" if len(ops) > 24 else ""))
+                                + ("  (24 biggest ops)" if n_ops > 24 else ""))
         self.zoom.apply_zoom()
         self.last["overall"] = orows
         self.last["filters"] = f
+
+    # ---------------------------------------------------------------
+    # 2.7 (C1): the cause op list and the op picked
+    def build_op_view(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(8)
+        self.ov_code = QLabel("")
+        self.ov_desc = label("", muted=True)
+        self.ov_desc.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        h1 = QHBoxLayout()
+        h1.setSpacing(12)
+        h1.addWidget(self.ov_code)
+        h1.addWidget(self.ov_desc, 1)
+        v.addLayout(h1)
+        self.ov_hours = QLabel("")
+        self.ov_share = QLabel("")
+        h2 = QHBoxLayout()
+        h2.setSpacing(12)
+        h2.addWidget(self.ov_hours)
+        h2.addWidget(self.ov_share, 1, Qt.AlignBottom)
+        v.addLayout(h2)
+        self.ov_range = Seg([("4W", "4"), ("3M", "13"), ("12W", "12"), ("1Y", "52"), ("All", "all")],
+                            "12", slot=self.paint_op)
+        self.ov_range.setToolTip("How many weeks the chart shows (up to the latest week)")
+        h3 = QHBoxLayout()
+        h3.addWidget(self.ov_range)
+        h3.addStretch(1)
+        v.addLayout(h3)
+        self.ov_chart = AreaChart(250)
+        v.addWidget(self.ov_chart)
+        self.ov_stats = {}
+        st = QFrame()
+        st.setObjectName("OvStats")
+        sl = QHBoxLayout(st)
+        sl.setContentsMargins(0, 10, 0, 10)
+        for k in ("Parts", "Entries", "Avg per entry", "Share"):
+            box = QVBoxLayout()
+            box.setSpacing(2)
+            cap = label(k, muted=True)
+            val = QLabel("")
+            box.addWidget(cap)
+            box.addWidget(val)
+            sl.addLayout(box, 1)
+            self.ov_stats[k] = val
+        self.ov_stats_frame = st
+        v.addWidget(st)
+        self.ov_where_lbl = QLabel("WHERE THE REWORK WAS DONE")
+        v.addWidget(self.ov_where_lbl)
+        self.ov_where = BarList(bold_pct=True)
+        v.addWidget(self.ov_where)
+        v.addStretch(1)
+        self.paint_op_view()
+        return w
+
+    def paint_op_view(self):
+        th = ctx.TH
+        self.ov_code.setStyleSheet("font-size: 22pt; font-weight: 700; color: %s;" % th["text"])
+        self.ov_desc.setStyleSheet("font-size: 14pt; color: %s;" % th["muted"])
+        self.ov_hours.setStyleSheet("font-size: 28pt; font-weight: 700; color: %s;" % th["text"])
+        self.ov_share.setStyleSheet("font-size: 12pt; font-weight: 600; color: %s; padding-bottom: 6px;"
+                                    % th["danger"])
+        for val in self.ov_stats.values():
+            val.setStyleSheet("font-size: 12pt; font-weight: 600; color: %s;" % th["text"])
+        self.ov_stats_frame.setStyleSheet(
+            "QFrame#OvStats { border: none; border-top: 1px solid %s; border-bottom: 1px solid %s; }"
+            % (th["border"], th["border"]))
+        self.ov_where_lbl.setStyleSheet("color: %s; font-size: 8.5pt; font-weight: 600; "
+                                        "letter-spacing: .5px; padding-top: 6px;" % th["muted"])
+
+    def fill_op_list(self, top, gh, gp, records):
+        """top: [(ck, {hour, units})] biggest first - the 12 biggest listed,
+        the rest as one 'Other' line (as before)."""
+        by_ck = {}
+        for r in records:
+            by_ck.setdefault((r["cause_op"], r["cause_op_desc"]), []).append(r)
+        ks = []
+        for r in records:
+            try:
+                ks.append((int(r.get("iso_year")), int(r.get("iso_week"))))
+            except (TypeError, ValueError):
+                pass
+        self._end_wk = max(ks) if ks else None
+        self._op_recs, self._op_tot, self._gh, self._gp = by_ck, dict(top), gh, gp
+        top_h = top[0][1]["hour"] if top else 1.0
+        items = []
+        for ck, e in top[:12]:
+            frac = (e["hour"] / gh) if gh else 0.0
+            trend = [v for _l, v in weekly_series(by_ck.get(ck, []), 12, end=self._end_wk)]
+            items.append((ck, "op %s" % ck[0], str(ck[1] or ""), "%s h" % fmt_hour(e["hour"]),
+                          heat_color(e["hour"] / top_h if top_h else 0.0), trend,
+                          "%s h · %.0f%% of rework · %s parts (%.1f%% of parts)"
+                          % (fmt_hour(e["hour"]), frac * 100, len(e["units"]),
+                             (len(e["units"]) / gp * 100.0) if gp else 0.0)))
+        rest = top[12:]
+        if rest:
+            rh = sum(e["hour"] for _ck, e in rest)
+            items.append((None, "Other %d ops" % len(rest), "%.0f%% of rework" % ((rh / gh * 100) if gh else 0),
+                          "%s h" % fmt_hour(rh), ctx.TH["muted"], None,
+                          "every cause op is in the Excel report"))
+        self.overall_t.set_items(items, self.sel_op)
+        self.sel_op = self.overall_t.sel
+        self.paint_op()
+
+    def pick_op(self, ck):
+        self.sel_op = ck
+        self.paint_op()
+
+    def paint_op(self):
+        ck = self.sel_op
+        e = getattr(self, "_op_tot", {}).get(ck) if ck is not None else None
+        if e is None:
+            self.ov_code.setText("")
+            self.ov_desc.setText("No rework in this selection")
+            self.ov_hours.setText("")
+            self.ov_share.setText("")
+            self.ov_chart.set_series([])
+            for val in self.ov_stats.values():
+                val.setText("-")
+            self.ov_where.set_items([])
+            return
+        recs = self._op_recs.get(ck, [])
+        gh = self._gh
+        self.ov_code.setText("op %s" % ck[0])
+        self.ov_desc.setText(str(ck[1] or ""))
+        self.ov_hours.setText("%s h" % fmt_hour(e["hour"]))
+        share = (e["hour"] / gh * 100.0) if gh else 0.0
+        self.ov_share.setText("%.0f%% of all rework" % share)
+        rng = self.ov_range.get()
+        n = None if rng == "all" else int(rng)
+        mx = max(v["hour"] for v in self._op_tot.values())
+        col = heat_color(e["hour"] / mx if mx else 0.0)
+        self.ov_chart.set_series(weekly_series(recs, n, end=self._end_wk),
+                                 color=mix(col, "#FFFFFF", 0.25))
+        self.ov_stats["Parts"].setText(str(len(e["units"])))
+        self.ov_stats["Entries"].setText(str(len(recs)))
+        self.ov_stats["Avg per entry"].setText(("%s h" % fmt_num(e["hour"] / len(recs))) if recs else "-")
+        self.ov_stats["Share"].setText("%.0f%%" % share)
+        where = {}
+        for r in recs:
+            where[r["comp"] or UNKNOWN] = where.get(r["comp"] or UNKNOWN, 0.0) + r["rw_hour"]
+        ws = sorted(where.items(), key=lambda kv: -kv[1])
+        wmax = ws[0][1] if ws else 1.0
+        self.ov_where.set_items([(k, h / wmax if wmax else 0.0, "%s h" % fmt_hour(h), "", col)
+                                 for k, h in ws[:8]])
+
+    def matrix(self, by_part):
+        """The PER PART tiles: part x reject op, RW hours in each tile (the
+        24 biggest ops), heat colours, a TOTAL row - for the screen and for
+        Excel alike."""
+        ops = {}
+        for part_no, rejs in by_part.items():
+            for rk, rej in rejs.items():
+                ops[rk[0]] = ops.get(rk[0], 0.0) + rej["hour"]
+        op_list = sorted(ops, key=lambda o: -ops[o])[:24]
+        op_list.sort(key=lambda o: (len(str(o)), str(o)))
+        cols = [("PART", 120)] + [(str(o), 52) for o in op_list]
+        drows, dbg, dfg, tips, plain = [], {}, {}, {}, set()
+        hmax = max([rej["hour"] for rejs in by_part.values() for rej in rejs.values()] or [1.0])
+        for ri, part_no in enumerate(sorted(by_part)):
+            line = [part_no]
+            cells = {rk[0]: (rk, rej) for rk, rej in by_part[part_no].items()}
+            for ci, o in enumerate(op_list, start=1):
+                if o in cells:
+                    rk, rej = cells[o]
+                    line.append(fmt_hour(rej["hour"]))
+                    dbg[(ri, ci)] = heat_color(rej["hour"] / hmax if hmax else 0)
+                    dfg[(ri, ci)] = "#FFFFFF"
+                    causes = sorted(rej["causes"].items(), key=lambda kv: -kv[1]["hour"])
+                    tips[(ri, ci)] = "%s  ·  reject op %s %s\n" % (part_no, rk[0], rk[1]) + "\n".join(
+                        "cause %s %s: %s h (%.0f%%)" % (ck[0], ck[1], fmt_hour(c["hour"]),
+                                                      (c["hour"] / rej["hour"] * 100.0)
+                                                      if rej["hour"] else 0.0)
+                        for ck, c in causes[:8])
+                else:
+                    line.append("")
+                    plain.add((ri, ci))
+            drows.append(line)
+        # v69 (CA1): a TOTAL row - each reject op over all parts
+        drows.append(["TOTAL"] + [fmt_hour(sum(by_part[pn][rk]["hour"] for pn in by_part
+                                               for rk in by_part[pn] if rk[0] == o))
+                                  for o in op_list])
+        bgs = ["a"] * (len(drows) - 1) + ["sub"]
+        return cols, drows, bgs, dbg, dfg, tips, plain, len(ops)
+
+    # ---- 2.7: Excel, as shown ----
+    def _note(self):
+        f = self.last["filters"] or {}
+        who = part_tag(f.get("part_no", ALL)) if f.get("part_no", ALL) != ALL else (
+            f.get("part_group", ALL) if f.get("part_group", ALL) != ALL else f.get("engineer", ALL))
+        return "%s  |  %s  |  rejected parts %s  |  RW hour %s" % (
+            "All parts" if who == ALL else who, f.get("time_label") or "all time", self.m_parts.val.text(), self.m_hours.val.text())
+
+    @staticmethod
+    def _spec(title, note, cols, rows, bgs=None, bolds=None, cell_bg=None, numeric=()):
+        return dict(title=title, note=note, footer="", columns=[c[0] for c in cols],
+                    widths=[c[1] for c in cols], rows=rows, row_bg=bgs or [], row_bold=bolds or [],
+                    groups=[], merge_cols=[], cell_span={}, cell_bg=cell_bg or {}, plain=set(),
+                    numeric=list(numeric))
+
+    def overall_spec(self):
+        rows = self.last["overall"]
+        if not rows:
+            return None
+        hmax = max([float(r[4]) for r in rows] or [1.0]) or 1.0
+        cbg = {(i, 4): heat_color(float(r[4]) / hmax) for i, r in enumerate(rows)}
+        return self._spec("CAUSE OP - OVERALL CAUSE OP SHARE (every cause op; the screen lists "
+                          "the 12 biggest and the rest as Other)", self._note(), OVERALL_COLS, rows,
+                          ["a" if i % 2 == 0 else "b" for i in range(len(rows))], cell_bg=cbg)
+
+    def detail_spec(self):
+        agg = self._agg
+        if not agg.get("breakdown"):
+            return None
+        cols, drows, bgs, dbg, _fg, _tips, plain, _n = self.matrix(agg["breakdown"])
+        sp = self._spec("CAUSE OP - PER PART / PER REJECT OP (RW hours, reject ops across)",
+                        self._note(), cols, drows, bgs, [False] * (len(drows) - 1) + [True],
+                        cell_bg=dbg, numeric=range(1, len(cols)))
+        return sp
+
+    def wc_spec(self):
+        rows = self.last["workcenter"]
+        if not rows:
+            return None
+        hmax = max([float(r[3]) for r in rows] or [1.0]) or 1.0
+        cbg = {(i, 3): heat_color(float(r[3]) / hmax) for i, r in enumerate(rows)}
+        return self._spec("CAUSE OP - BY REWORK WORK CENTRE", self._note(), WORKCENTER_COLS, rows,
+                          ["a" if i % 2 == 0 else "b" for i in range(len(rows))], cell_bg=cbg)
+
+    def _tag(self):
+        f = self.last["filters"] or {}
+        return str(part_tag(f.get("part_no", ALL)) if f.get("part_no", ALL) != ALL else (
+            f.get("part_group", ALL) if f.get("part_group", ALL) != ALL else f.get("engineer", ALL)))
+
+    def _export_one(self, name, sheet, fn):
+        if not self.last["filters"]:
+            QMessageBox.warning(self, "Nothing to export", "Open the page first.")
+            return
+        export_view_dialog(self, "Cause_Op_%s_%s" % (name, self._tag()), lambda: [(sheet, fn())])
+
+    def export_overall_view(self):
+        self._export_one("Overall", "OVERALL CAUSE SHARE", self.overall_spec)
+
+    def export_detail_view(self):
+        self._export_one("Per_part", "PER PART AS SHOWN", self.detail_spec)
+
+    def export_wc_view(self):
+        self._export_one("Work_centre", "BY REWORK WORKCENTER", self.wc_spec)
 
     def do_export(self):
         f = self.last["filters"]
@@ -342,12 +596,17 @@ class Page(QWidget):
             export_cause_to_excel(path, header, [c[0] for c in OVERALL_COLS], self.last["overall"],
                                   [c[0] for c in CAUSE_COLS], self.last["detail"],
                                   [c[0] for c in WORKCENTER_COLS], self.last["workcenter"])
+            # 2.7: the PER PART tiles as they are shown, after the report's sheets
+            ds = self.detail_spec()
+            if ds and ds.get("rows"):
+                export_tables(path, [("PER PART AS SHOWN", ds)], append=True)
         except Exception as e:
             QMessageBox.critical(self, "Export failed", "%s\n\n%s" % (e, traceback.format_exc()))
             return
         ctx.status("Exported: " + path)
 
     def refresh_theme(self):
+        self.paint_op_view()
         for m in (self.m_parts, self.m_hours, self.m_all_parts, self.m_all_hours):
             m.paint()
         if self.built:
