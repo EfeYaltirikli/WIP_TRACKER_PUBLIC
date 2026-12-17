@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QMessageBox, Q
                                QLabel, QSizePolicy)
 
 from wip_core import (ALL, UNKNOWN, all_parts_totals, export_cause_to_excel,
-                      fmt_hour, run_analysis_cached, unit_key)
+                      fmt_hour, run_analysis_cached, save_prefs, unit_key)
 from qt_widgets import (ctx, Splitter, ModuleCard, DataTable, FilterBar, Toggle, label, ZoomControl,
                         MetricBox, heat_color, BarList, ModuleGrid, page_layout, page_head,
                         export_button, export_tables, export_view_dialog, OpList, AreaChart,
@@ -26,6 +26,7 @@ from qt_page_analysis import part_tag
 
 OVERALL_COLS = [("CAUSE OP", 90), ("CAUSE OP DESCRIPTION", 220), ("REJECTED PARTS", 100),
                 ("% OF PARTS", 100), ("RW HOUR", 90), ("% OF RW HOUR", 110)]
+REJECT_COLS = [("REJECT OP", 90), ("REJECT OP DESCRIPTION", 220)] + OVERALL_COLS[2:]
 CAUSE_COLS = [("PART NO", 120), ("REJECT OP", 80), ("REJECT OP DESCRIPTION", 200),
               ("CAUSE OP", 80), ("CAUSE OP DESCRIPTION", 200), ("RW HOUR", 80),
               ("% OF THIS REJECT OP", 130)]
@@ -39,7 +40,7 @@ class Page(QWidget):
         self.setObjectName("Page")
         self.built = False
         self._agg = {"key": None}
-        self.last = {"overall": [], "detail": [], "workcenter": [], "filters": None}
+        self.last = {"overall": [], "reject": [], "detail": [], "workcenter": [], "filters": None}
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.refresh)
@@ -104,6 +105,13 @@ class Page(QWidget):
         self.overall_t = OpList()
         self.overall_t.picked.connect(self.pick_op)
         self.sel_op = None
+        # 2.7.5: the same list and charts by the CAUSE op or by the REJECT op
+        by = ctx.prefs.get("cause_overall_by")
+        self.op_by = Seg([("Cause op", "cause"), ("Reject op", "reject")],
+                         by if by in ("cause", "reject") else "cause", slot=self.switch_by)
+        self.op_by.setToolTip("Cause op: the operation that caused the rework\n"
+                              "Reject op: the operation the rework was booked on")
+        self.overall.add_extra(self.op_by)
         self.overall_box = QWidget()
         ob = QHBoxLayout(self.overall_box)
         ob.setContentsMargins(0, 0, 0, 0)
@@ -167,7 +175,7 @@ class Page(QWidget):
     def aggregates(self, records):
         if self._agg["key"] == id(records):
             return self._agg
-        overall, by_part, by_wc = {}, {}, {}
+        overall, by_reject, by_part, by_wc = {}, {}, {}, {}
         for r in records:
             hour = r["rw_hour"]
             unit = unit_key(r)
@@ -177,6 +185,9 @@ class Page(QWidget):
             e["units"].add(unit)
             bucket = by_part.setdefault(r["part_no"], {})
             rk = (r["reject_op"], r["reject_op_desc"])
+            e = by_reject.setdefault(rk, {"hour": 0.0, "units": set()})
+            e["hour"] += hour
+            e["units"].add(unit)
             rej = bucket.setdefault(rk, {"causes": {}, "hour": 0.0, "units": set()})
             rej["hour"] += hour
             rej["units"].add(unit)
@@ -189,7 +200,7 @@ class Page(QWidget):
             w["units"].add(unit)
             if r["wc_code"]:
                 w["codes"].add(r["wc_code"])
-        self._agg = {"key": id(records), "overall": overall, "breakdown": by_part,
+        self._agg = {"key": id(records), "overall": overall, "reject": by_reject, "breakdown": by_part,
                      "workcenter": by_wc}
         return self._agg
 
@@ -269,15 +280,20 @@ class Page(QWidget):
         totals = agg["overall"]
         gh = sum(e["hour"] for e in totals.values())
         gp = res["part_count"]
-        orows = []
-        for ck, e in sorted(totals.items(), key=lambda kv: -kv[1]["hour"]):
-            orows.append([ck[0], ck[1], str(len(e["units"])),
-                          "%.1f%%" % ((len(e["units"]) / gp * 100.0) if gp else 0.0),
-                          fmt_hour(e["hour"]), "%.1f%%" % ((e["hour"] / gh * 100.0) if gh else 0.0)])
+
+        def share_rows(tot):
+            return [[ck[0], ck[1], str(len(e["units"])),
+                     "%.1f%%" % ((len(e["units"]) / gp * 100.0) if gp else 0.0),
+                     fmt_hour(e["hour"]), "%.1f%%" % ((e["hour"] / gh * 100.0) if gh else 0.0)]
+                    for ck, e in sorted(tot.items(), key=lambda kv: -kv[1]["hour"])]
+        orows = share_rows(totals)
+        self.last["reject"] = share_rows(agg["reject"])
+        self.overall.title_lbl.setText("Overall %s op share" % self.op_by.get())
         self.when_lbl.setText(f["time_label"])
         self.overall.set_sub("%s h" % fmt_hour(gh))
         if self.t_overall.isChecked() or self.overall.detached:
-            top = sorted(totals.items(), key=lambda kv: -kv[1]["hour"])
+            shown = agg["reject"] if self.op_by.get() == "reject" else totals
+            top = sorted(shown.items(), key=lambda kv: -kv[1]["hour"])
             self.fill_op_list(top, gh, gp, res["records"])
         wrows = []
         for desc, e in sorted(agg["workcenter"].items(), key=lambda kv: -kv[1]["hour"]):
@@ -398,16 +414,30 @@ class Page(QWidget):
         self.ov_where_lbl.setStyleSheet("color: %s; font-size: 8.5pt; font-weight: 600; "
                                         "letter-spacing: .5px; padding-top: 6px;" % th["muted"])
 
+    def op_of(self, r):
+        """The operation a record is listed under: cause or reject."""
+        k = self.op_by.get()
+        return r[k + "_op"], r[k + "_op_desc"]
+
+    def switch_by(self):
+        ctx.prefs["cause_overall_by"] = self.op_by.get()
+        try:
+            save_prefs(ctx.prefs)
+        except Exception:
+            pass
+        self.sel_op = None                 # the other list starts at its biggest
+        self.refresh(force=True)
+
     def fill_op_list(self, top, gh, gp, records):
         """top: [(ck, {hour, units})] biggest first - the 12 biggest listed,
         the rest as one 'Other' line (as before)."""
         by_ck, past = {}, {}
         for r in records:
-            by_ck.setdefault((r["cause_op"], r["cause_op_desc"]), []).append(r)
+            by_ck.setdefault(self.op_of(r), []).append(r)
         # 2.7.1: the trend lines run over 12 weeks whatever the date filter
         hist = rework_history(self.bar, self._flt, 12)
         for r in hist["records"]:
-            past.setdefault((r["cause_op"], r["cause_op_desc"]), []).append(r)
+            past.setdefault(self.op_of(r), []).append(r)
         self._end_wk = hist["end"]
         self._op_recs, self._op_tot, self._gh, self._gp = by_ck, dict(top), gh, gp
         top_h = top[0][1]["hour"] if top else 1.0
@@ -425,7 +455,7 @@ class Page(QWidget):
             rh = sum(e["hour"] for _ck, e in rest)
             items.append((None, "Other %d ops" % len(rest), "%.0f%% of rework" % ((rh / gh * 100) if gh else 0),
                           "%s h" % fmt_hour(rh), ctx.TH["muted"], None,
-                          "every cause op is in the Excel report"))
+                          "every %s op is in the Excel report" % self.op_by.get()))
         self.overall_t.set_items(items, self.sel_op)
         self.sel_op = self.overall_t.sel
         self.paint_op()
@@ -439,6 +469,7 @@ class Page(QWidget):
         e = getattr(self, "_op_tot", {}).get(ck) if ck is not None else None
         if e is None:
             self.ov_code.setText("")
+            self.ov_code.setMinimumWidth(0)
             self.ov_desc.setText("No rework in this selection")
             self.ov_hours.setText("")
             self.ov_share.setText("")
@@ -450,6 +481,9 @@ class Page(QWidget):
         recs = self._op_recs.get(ck, [])
         gh = self._gh
         self.ov_code.setText("op %s" % ck[0])
+        self.ov_code.ensurePolished()      # its own big font first: the number was cut off
+        self.ov_code.setMinimumWidth(0)
+        self.ov_code.setMinimumWidth(self.ov_code.sizeHint().width() + 4)
         self.ov_desc.setText(str(ck[1] or ""))
         self.ov_hours.setText("%s h" % fmt_hour(e["hour"]))
         share = (e["hour"] / gh * 100.0) if gh else 0.0
@@ -460,7 +494,7 @@ class Page(QWidget):
         col = heat_color(e["hour"] / mx if mx else 0.0)
         hist = rework_history(self.bar, self._flt, n)
         series = weekly_series([r for r in hist["records"]
-                                if (r["cause_op"], r["cause_op_desc"]) == ck], n, end=hist["end"])
+                                if self.op_of(r) == ck], n, end=hist["end"])
         self.ov_chart.set_series(series, color=mix(col, "#FFFFFF", 0.25),
                                  mark=history_mark(hist, len(series)))
         self.ov_stats["Parts"].setText(str(len(e["units"])))
@@ -529,14 +563,16 @@ class Page(QWidget):
                     groups=[], merge_cols=[], cell_span={}, cell_bg=cell_bg or {}, plain=set(),
                     numeric=list(numeric))
 
-    def overall_spec(self):
-        rows = self.last["overall"]
+    def overall_spec(self, by=None):
+        by = by or self.op_by.get()
+        rows = self.last["reject" if by == "reject" else "overall"]
         if not rows:
             return None
         hmax = max([float(r[4]) for r in rows] or [1.0]) or 1.0
         cbg = {(i, 4): heat_color(float(r[4]) / hmax) for i, r in enumerate(rows)}
-        return self._spec("CAUSE OP - OVERALL CAUSE OP SHARE (every cause op; the screen lists "
-                          "the 12 biggest and the rest as Other)", self._note(), OVERALL_COLS, rows,
+        return self._spec("CAUSE OP - OVERALL %s OP SHARE (every %s op; the screen lists "
+                          "the 12 biggest and the rest as Other)" % (by.upper(), by), self._note(),
+                          REJECT_COLS if by == "reject" else OVERALL_COLS, rows,
                           ["a" if i % 2 == 0 else "b" for i in range(len(rows))], cell_bg=cbg)
 
     def detail_spec(self):
@@ -570,7 +606,8 @@ class Page(QWidget):
         export_view_dialog(self, "Cause_Op_%s_%s" % (name, self._tag()), lambda: [(sheet, fn())])
 
     def export_overall_view(self):
-        self._export_one("Overall", "OVERALL CAUSE SHARE", self.overall_spec)
+        by = self.op_by.get()
+        self._export_one("Overall_%s" % by, "OVERALL %s SHARE" % by.upper(), self.overall_spec)
 
     def export_detail_view(self):
         self._export_one("Per_part", "PER PART AS SHOWN", self.detail_spec)
@@ -606,6 +643,10 @@ class Page(QWidget):
             ds = self.detail_spec()
             if ds and ds.get("rows"):
                 export_tables(path, [("PER PART AS SHOWN", ds)], append=True)
+            # 2.7.5: the overall share by reject op as well, whichever is on screen
+            rs = self.overall_spec("reject")
+            if rs:
+                export_tables(path, [("OVERALL REJECT SHARE", rs)], append=True)
         except Exception as e:
             QMessageBox.critical(self, "Export failed", "%s\n\n%s" % (e, traceback.format_exc()))
             return
