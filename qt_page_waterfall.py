@@ -16,18 +16,19 @@ import traceback
 
 from PySide6.QtCore import Qt, QTimer, QRect, QRectF, QPoint, QPointF
 from PySide6.QtGui import QColor, QPainter, QPen, QFont, QFontMetrics, QBrush, QLinearGradient
-from PySide6.QtWidgets import (QWidget, QMessageBox, QFileDialog,
+from PySide6.QtWidgets import (QWidget, QDialog, QMessageBox, QFileDialog,
                                QAbstractScrollArea, QSlider, QSpinBox, QFrame, QToolTip,
                                QVBoxLayout)
 
 from wip_core import (ALL, UNKNOWN, WF_STATUS_COLOR_KEY, WORDS,
                       export_waterfall_to_excel, fmt_hour, format_wf_hours,
                       norm_text, route_step, time_mode_to_date_range, wf_format_remaining,
-                      wf_predicted_view, wf_current_op)
+                      wf_predicted_view, wf_current_op, serial_traveler)
 from qt_widgets import (ctx, ModuleCard, FilterBar, Toggle, Seg, FlowLayout,
                         label, button, hbox, KpiInline, ModuleGrid, page_layout,
                         page_head, export_button, view_room, mix, export_tables,
-                        export_view_dialog, Inspector, with_inspector)
+                        export_view_dialog, Inspector, with_inspector,
+                        DataTable, autofit_columns, table_spec)
 from qt_theme import FLAG_COLORS, FONT
 import qt_theme
 
@@ -597,6 +598,92 @@ class WaterfallMatrix(QAbstractScrollArea):
         super().wheelEvent(e)
 
 
+class TravelerDialog(QDialog):
+    """2.7.1: one serial down its traveler - an operation per line with its
+    lead time, who completed it and on which machine."""
+
+    COLS = [("OP NO", 70), ("DESCRIPTION", 220), ("STATUS", 100), ("LEAD TIME", 90), ("COMPLETED", 130),
+            ("EMPLOYEE NO", 100), ("COMPLETED BY", 160), ("MACHINE NO", 100), ("MACHINE", 180),
+            ("OP HOURS", 80), ("RW HOURS", 80)]
+    INK = {"done": "wf_green", "on machine": "wf_running", "waiting": "wf_wait"}
+
+    def __init__(self, parent, data, unit="days"):
+        super().__init__(parent)
+        self.data = data
+        self.setWindowTitle("Traveler - %s" % data["serial"])
+        self.resize(1400, 760)
+        lay = QVBoxLayout(self)
+        self.unit = Seg([("Days", "days"), ("Hours", "hours")],
+                        unit if unit in ("days", "hours") else "days", slot=self.fill)
+        title = label("%s  ·  %s" % (data["serial"], data["part"]))
+        title.setStyleSheet("font-size: 15pt; font-weight: 700; color: %s;" % ctx.TH["text"])
+        lay.addWidget(hbox(title, None, self.unit, export_button(self.export)))
+        self.note = label("", muted=True, wrap=True)
+        lay.addWidget(self.note)
+        self.table = DataTable()
+        lay.addWidget(self.table, 1)
+        lay.addWidget(label(
+            "Lead time: from the completion of the operation booked before it to its own "
+            "completion, in clock time. Completed by / machine: the booking that closed the "
+            "operation (X), or its last booking when there is no X. An operation closed before "
+            "the one above it shows no lead time.", muted=True, wrap=True))
+        self.fill()
+
+    def fill(self):
+        d, unit = self.data, self.unit.get()
+        u = "d" if unit == "days" else "h"
+        rows, bold, fg = [], [], {}
+        for i, s in enumerate(d["steps"]):
+            when = s["when"]
+            fin = when is not None and s["state"] in ("done", "not on traveler")
+            rows.append([
+                s["op"], s["desc"], s["state"],
+                "start" if s["start"] else format_wf_hours(s["lead"], unit),
+                (when.strftime("%d.%m.%Y %H:%M") if (when.hour or when.minute)
+                 else when.strftime("%d.%m.%Y")) if fin else "",
+                s["emp_no"], s["emp_name"], s["wc"], s["machine"],
+                fmt_hour(s["hours"]) if s["hours"] else "",
+                fmt_hour(s["rework"]) if s["rework"] else ""])
+            bold.append(s["state"] in ("on machine", "waiting"))
+            key = self.INK.get(s["state"])
+            if key:
+                fg[(i, 2)] = ctx.TH[key]
+            if s["rework"]:
+                fg[(i, 10)] = ctx.TH["danger"]
+        rows.append(["", "TOTAL", "", format_wf_hours(d["total"], unit), "", "", "", "", "",
+                     fmt_hour(sum(s["hours"] for s in d["steps"])),
+                     fmt_hour(sum(s["rework"] for s in d["steps"]))])
+        bold.append(True)
+        cols = [("LEAD %s" % unit.upper() if c[0] == "LEAD TIME" else c[0], c[1]) for c in self.COLS]
+        n = sum(1 for s in d["steps"] if s["on_route"])
+        done = sum(1 for s in d["steps"] if s["on_route"] and s["state"] in ("done", "no booking"))
+        bits = ["%d of %d operations done (whole traveler)" % (done, n) if n else "no traveler stored for this part"]
+        if d["status"]:
+            bits.append(status_text(d["row"]) if d["row"] else d["status"])
+        if d["start"]:
+            bits.append("started %s" % d["start"].strftime("%d.%m.%Y"))
+        if d["total"] is not None:
+            bits.append("lead time so far %s %s" % (format_wf_hours(d["total"], unit), u))
+        self.note.setText("   |   ".join(bits))
+        self.table.set_data(autofit_columns(cols, rows), rows,
+                            ["ab"[i % 2] for i in range(len(rows) - 1)] + ["sub"], bold, [],
+                            frozen=1, cell_fg=fg)
+
+    def export(self):
+        export_view_dialog(self, "Traveler_%s" % self.data["serial"], lambda: [
+            ("Traveler", table_spec(self.table, "TRAVELER - %s  ·  %s"
+                                    % (self.data["serial"], self.data["part"]), self.note.text()))])
+
+
+def show_traveler(serial, part="", unit="days"):
+    data = serial_traveler(ctx.db, serial, part)
+    if not data or not data["steps"]:
+        QMessageBox.information(ctx.window, "Traveler",
+                                "No production entry is stored for serial %s." % serial)
+        return
+    TravelerDialog(ctx.window, data, unit).exec()
+
+
 def wf_from_op_view(view, step):
     """2.1.1 FROM OP: only the serials at route step `step` or further on
     (a part done with the whole route counts as furthest).  Where a part
@@ -704,6 +791,12 @@ class Page(QWidget):
         self.insp_next = QVBoxLayout()
         self.insp.extra.addWidget(self.insp.section("NEXT"))
         self.insp.extra.addLayout(self.insp_next)
+        self.insp_trav = button("Show traveler", slot=self.open_traveler)
+        self.insp_trav.setToolTip("The serial's operations from top to bottom: lead time, "
+                                  "who completed each one, on which machine")
+        self.insp_trav.hide()
+        self.insp.foot.addWidget(self.insp_trav, 1)
+        self.insp_serial = None
         self.insp.W = 270
         self.insp.setFixedWidth(270)
         head.addWidget(self.insp.make_toggle())
@@ -982,7 +1075,12 @@ class Page(QWidget):
                 self.inspect_row(i)
                 return
         self.insp.show_empty("SERIAL", "")
+        self.insp_trav.hide()
         self._fill_next([])
+
+    def open_traveler(self):
+        if self.insp_serial:
+            show_traveler(self.insp_serial, self.last.get("part") or "", self.unit.get())
 
     def _fill_next(self, items):
         while self.insp_next.count():
@@ -1009,6 +1107,7 @@ class Page(QWidget):
         m = self.matrix
         if not ctx.selected_serial or not (0 <= ri < len(m.rows)):
             self.insp.show_empty("SERIAL", "")
+            self.insp_trav.hide()
             self._fill_next([])
             return
         row, route = m.rows[ri], m.route
@@ -1034,6 +1133,8 @@ class Page(QWidget):
                 ("Rework", ("%d · %s h" % (len(reworks), fmt_hour(rw_h))) if reworks else "none",
                  ctx.TH["danger"] if reworks else None)]
         self.insp.set_rows("SERIAL", row["serial"], rows)
+        self.insp_serial = row["serial"]
+        self.insp_trav.show()
         # the next two steps of the route after the one it is at (the rule
         # CURRENT OP is read by - wf_current_op)
         nxt = []

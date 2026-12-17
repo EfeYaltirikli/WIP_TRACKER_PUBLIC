@@ -21,7 +21,7 @@ from wip_core import (ALL, UNKNOWN, all_parts_totals, export_cause_to_excel,
 from qt_widgets import (ctx, Splitter, ModuleCard, DataTable, FilterBar, Toggle, label, ZoomControl,
                         MetricBox, heat_color, BarList, ModuleGrid, page_layout, page_head,
                         export_button, export_tables, export_view_dialog, OpList, AreaChart,
-                        Seg, weekly_series, fmt_num, mix)
+                        Seg, weekly_series, fmt_num, mix, rework_history, history_mark)
 from qt_page_analysis import part_tag
 
 OVERALL_COLS = [("CAUSE OP", 90), ("CAUSE OP DESCRIPTION", 220), ("REJECTED PARTS", 100),
@@ -257,6 +257,7 @@ class Page(QWidget):
             self.paint_op()
             return
         f = self.bar.analysis_filters("cause")
+        self._flt = f
         res = run_analysis_cached(ctx.db, f)
         self.when_lbl.setText(f["time_label"])
         self.m_parts.set(res["part_count"])
@@ -346,10 +347,14 @@ class Page(QWidget):
         h2.addWidget(self.ov_share, 1, Qt.AlignBottom)
         v.addLayout(h2)
         self.ov_range = Seg([("4W", "4"), ("3M", "13"), ("12W", "12"), ("1Y", "52"), ("All", "all")],
-                            "12", slot=self.paint_op)
-        self.ov_range.setToolTip("How many weeks the chart shows (up to the latest week)")
+                            "4", slot=self.paint_op)
+        self.ov_range.setToolTip("How many weeks the chart shows, up to the week the date filter "
+                                 "ends in.\nThe date filter does not cut it; its own weeks are "
+                                 "shaded. Every other filter applies.")
         h3 = QHBoxLayout()
+        h3.setSpacing(12)
         h3.addWidget(self.ov_range)
+        h3.addWidget(label("RW hours per week · the filtered weeks are shaded", muted=True))
         h3.addStretch(1)
         v.addLayout(h3)
         self.ov_chart = AreaChart(250)
@@ -396,22 +401,20 @@ class Page(QWidget):
     def fill_op_list(self, top, gh, gp, records):
         """top: [(ck, {hour, units})] biggest first - the 12 biggest listed,
         the rest as one 'Other' line (as before)."""
-        by_ck = {}
+        by_ck, past = {}, {}
         for r in records:
             by_ck.setdefault((r["cause_op"], r["cause_op_desc"]), []).append(r)
-        ks = []
-        for r in records:
-            try:
-                ks.append((int(r.get("iso_year")), int(r.get("iso_week"))))
-            except (TypeError, ValueError):
-                pass
-        self._end_wk = max(ks) if ks else None
+        # 2.7.1: the trend lines run over 12 weeks whatever the date filter
+        hist = rework_history(self.bar, self._flt, 12)
+        for r in hist["records"]:
+            past.setdefault((r["cause_op"], r["cause_op_desc"]), []).append(r)
+        self._end_wk = hist["end"]
         self._op_recs, self._op_tot, self._gh, self._gp = by_ck, dict(top), gh, gp
         top_h = top[0][1]["hour"] if top else 1.0
         items = []
         for ck, e in top[:12]:
             frac = (e["hour"] / gh) if gh else 0.0
-            trend = [v for _l, v in weekly_series(by_ck.get(ck, []), 12, end=self._end_wk)]
+            trend = [v for _l, v in weekly_series(past.get(ck, []), 12, end=self._end_wk)]
             items.append((ck, "op %s" % ck[0], str(ck[1] or ""), "%s h" % fmt_hour(e["hour"]),
                           heat_color(e["hour"] / top_h if top_h else 0.0), trend,
                           "%s h · %.0f%% of rework · %s parts (%.1f%% of parts)"
@@ -455,8 +458,11 @@ class Page(QWidget):
         n = None if rng == "all" else int(rng)
         mx = max(v["hour"] for v in self._op_tot.values())
         col = heat_color(e["hour"] / mx if mx else 0.0)
-        self.ov_chart.set_series(weekly_series(recs, n, end=self._end_wk),
-                                 color=mix(col, "#FFFFFF", 0.25))
+        hist = rework_history(self.bar, self._flt, n)
+        series = weekly_series([r for r in hist["records"]
+                                if (r["cause_op"], r["cause_op_desc"]) == ck], n, end=hist["end"])
+        self.ov_chart.set_series(series, color=mix(col, "#FFFFFF", 0.25),
+                                 mark=history_mark(hist, len(series)))
         self.ov_stats["Parts"].setText(str(len(e["units"])))
         self.ov_stats["Entries"].setText(str(len(recs)))
         self.ov_stats["Avg per entry"].setText(("%s h" % fmt_num(e["hour"] / len(recs))) if recs else "-")

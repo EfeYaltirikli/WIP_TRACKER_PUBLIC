@@ -304,8 +304,8 @@ def _load_file(path, dataset=None, replace=True, skip_duplicates=True, log=None,
     if dataset == "rw":
         # 2.6.2: the shared file is read into Windows' memory meanwhile,
         # so the delete of the old rows does not wait on the network
-        if replace:
-            ctx.db.start_read_ahead()
+        # (2.7.1: for ADD too - it reads the touched days and serials)
+        ctx.db.start_read_ahead()
         with wip_core.tstep("upload: rw read columns", rows=len(rows)):
             sap_rows, sap_info = sap_read(path, sheet, hrow, day_first=True, log=say,
                                           progress=ctx.db.progress,
@@ -877,7 +877,7 @@ class Page(QWidget):
                                    % (col, ctx.TH["surf2"]))
 
     def paint_mode_lbl(self):
-        self.mode_lbl.setText("Add · keep stored rows, add new ones" if self.mode.get() == "add"
+        self.mode_lbl.setText("Add · the file's parts are renewed on the file's days, the rest stays" if self.mode.get() == "add"
                               else "Change · the stored rows of that data set are replaced")
 
     def paint_tiles(self):

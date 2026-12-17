@@ -1,4 +1,4 @@
-WIP TRACKER 2.7.0 - YENI TASARIM (Qt / PySide6)
+WIP TRACKER 2.7.1 - YENI TASARIM (Qt / PySide6)
 =============================================
 
 Bu surum ekranlari bastan yeni tasarimla (Qt) kurar.  Veri, hesaplar ve
@@ -78,6 +78,37 @@ eski surumle yan yana calisabilir.
   qt_forecast_tools.py Forecast > Tool need (2.5.0)
   qt_page_acc.py       Custom Analysis
   qt_page_settings.py  Data & Settings (ADMIN bolumu yalniz admin/co-admin)
+
+
+============================================================
+2.7.1  -  HAFTALIK GRAFIKLER, ADD ILE YUKLEME HIZI (17.12.2026)
+--------------------------------------------------------------------------------
+  * Analiz hesaplari DEGISMEDI.  Veritabaninda bir sey yapmaniz gerekmez.
+  * GRAFIKLER (RW Analysis sag panel, Cause Op): tarih filtresi artik
+    grafigi KESMEZ.  Tek hafta secili iken onceki haftalar 0 gorunuyordu.
+    Simdi filtrenin bittigi haftadan geriye son 4 hafta cizilir (4W; 12W
+    ve 1Y de secilebilir), secili hafta golgeli.  Diger filtreler (parca,
+    grup, muhendis, seri, tezgah, TECO/MRB/SCRAP) gecerlidir.  Cause Op
+    listesindeki kucuk egriler de 12 haftayi gosterir.
+  * ADD ILE YUKLEME: 1 haftalik dosya 114 sn suruyordu; 67 sn'si butun
+    serilerin waterfall'inin ag uzerinden bastan hesaplanmasiydi.  Artik
+    yalniz dosyanin dokundugu seriler hesaplanir; sonuc tam hesapla
+    satir satir aynidir.  Ortak dosya once buyuk parcalarla okunur
+    (2.6.2'de yalniz Change icin vardi).
+  * ADD ARTIK PARCA BAZINDA: yalniz dosyadaki parca numaralarinin, yalniz
+    dosyadaki gunlere ait kayitlari silinip yenilenir.  Diger parcalar ve
+    diger gunler OLDUGU GIBI kalir (eskiden o gunlerin tamami silinirdi).
+    Aralik 1-4 yuklu iken 1-7'yi Add ile yuklemek 1-4'u iki kez saymaz.
+    Dikkat: dosyada HIC bulunmayan bir parcanin eski kayitlari silinmez;
+    onu da silmek icin Change kullanin.
+  * SHOW TRAVELER: RW Analysis ve Waterfall'da sag paneldeki yeni dugme.
+    Serinin butun operasyonlari yukaridan asagiya: op no, durum, lead
+    time (gun / saat), bitis tarihi, tamamlayanin sicil no ve adi, tezgah
+    no ve adi, op saati, rework saati.  Excel'e aktarilabilir.
+  * TEZGAH (Machines) FILTRESI DUZELTILDI (RW Analysis, Cause Op): secilen
+    tezgahta hicbir seri yoksa butun kayitlar gorunuyordu, simdi bos.
+  * TIMING.txt: "rw write to database" satirinda with_waterfall artik
+    kac serinin hesaplandigini yazar.
 
 
 ============================================================

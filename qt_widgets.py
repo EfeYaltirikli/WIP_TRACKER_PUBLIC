@@ -12,6 +12,7 @@
 """
 
 import datetime
+import json
 import math
 import re
 
@@ -1808,7 +1809,7 @@ class FilterBar(QWidget):
         """The whole filter dict the analysis core expects, for `page`
         (its own merge switch and week start), with the MACHINES filter
         folded into the serial list the way the Tk pages did it."""
-        from wip_core import allowed_part_keys, time_mode_to_date_range
+        from wip_core import allowed_part_keys, time_mode_to_date_range, NO_SERIAL
         f = dict(self.filters())
         f.update({"engineer": self.engineer(), "part_group": self.group(),
                   "part_no": self.parts.get_selected() if self.parts else ALL,
@@ -1827,7 +1828,7 @@ class FilterBar(QWidget):
             from_m = self.machine_serials(d1, d2, part_keys=scope)
             if from_m is not None:
                 chosen = self.get_serials()
-                f["serials"] = sorted((chosen & from_m) if chosen else from_m)
+                f["serials"] = sorted((chosen & from_m) if chosen else from_m) or NO_SERIAL
         return f
 
     def machine_scope_for(self, page):
@@ -4048,6 +4049,73 @@ def weekly_series(records, n_weeks=12, value=lambda r: r.get("rw_hour") or 0.0, 
     return list(reversed(out))
 
 
+def rework_history(bar, f, weeks):
+    """2.7.1: the rework behind a weekly chart.  Every filter of `f` holds
+    EXCEPT the time frame: with one week on screen the chart has to show
+    the weeks before it too, not zeros.
+
+    It ends at the week the time filter ends in (no later than the latest
+    stored rework) and goes `weeks` back (None = everything).
+    {"records", "end": (year, week) or None, "sel": (first, last week's
+    Monday) of the time filter, or None}"""
+    from wip_core import (allowed_part_keys, run_analysis, time_mode_to_date_range, week_bounds)
+    db = ctx.db
+    wk = int(f["wk_day"]) if f.get("wk_day") is not None else db.week_start()
+    codes = bar.machine_codes()
+    key = json.dumps([{k: v for k, v in f.items() if k != "serials"}, sorted(bar.get_serials()),
+                      sorted(codes or ()), str(bar.machine_limit()) if codes else "", weeks, wk,
+                      str(db.data_version()), str(db.annotation_version())],
+                     sort_keys=True, default=str)
+    keep = bar.__dict__.setdefault("_history", {})
+    if key in keep:
+        return keep[key]
+    off = week_offset(wk)
+
+    def monday(d):
+        d = d + datetime.timedelta(days=off)
+        return d - datetime.timedelta(days=d.weekday())
+    d1, d2 = time_mode_to_date_range(f, wk)
+    row = db.conn.execute("SELECT MAX(rw_date) FROM rw WHERE rw_date <= ?",
+                          (datetime.date.today().isoformat(),)).fetchone()
+    latest = parse_date(row[0]) if row and row[0] else None
+    ends = [d for d in (d2, latest) if d is not None]
+    out = {"records": [], "end": None, "sel": None}
+    if ends:
+        end = iso_year_week(min(ends), off)
+        h1, h2 = week_bounds(end[0], end[1], wk)
+        h1 = h1 - datetime.timedelta(days=7 * (weeks - 1)) if weeks else None
+        g = dict(f, time_mode="dates", date_start=h1.isoformat() if h1 else None,
+                 date_end=h2.isoformat(), records_only=True)
+        chosen = bar.get_serials()
+        from_m = bar.machine_serials(h1, h2, part_keys=allowed_part_keys(
+            db, f.get("engineer"), f.get("part_group"), f.get("part_no"), f.get("merge")))
+        if from_m is not None:
+            chosen = (chosen & from_m) if chosen else from_m
+        g["serials"] = sorted(chosen)
+        out["end"] = end
+        if chosen or from_m is None:
+            out["records"] = run_analysis(db, g)
+        if d1 is not None or d2 is not None:
+            out["sel"] = (monday(d1) if d1 else datetime.date.min,
+                          monday(d2) if d2 else datetime.date.max)
+    while len(keep) >= 3:
+        keep.pop(next(iter(keep)))
+    keep[key] = out
+    return out
+
+
+def history_mark(hist, n):
+    """(first, last) index of the filter's own weeks in a series of n weeks
+    ending at hist["end"], or None."""
+    if not hist.get("sel") or not hist.get("end") or not n:
+        return None
+    last = datetime.date.fromisocalendar(hist["end"][0], hist["end"][1], 1)
+    a, b = hist["sel"]
+    on = [i for i in range(n)
+          if a <= last - datetime.timedelta(days=7 * (n - 1 - i)) <= b]
+    return (on[0], on[-1]) if on and len(on) < n else None
+
+
 class Sparkline(QWidget):
     """A small trend line (the C1 op list)."""
 
@@ -4083,14 +4151,15 @@ class AreaChart(QWidget):
     def __init__(self, height=220, unit="h"):
         super().__init__()
         self.series, self.color, self.unit = [], None, unit
+        self.mark = None             # 2.7.1: the weeks the time filter covers
         self.hover = None
         self.setMinimumHeight(height)
         self.setMouseTracking(True)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setFixedHeight(height)
 
-    def set_series(self, series, color=None):
-        self.series, self.color = list(series), color
+    def set_series(self, series, color=None, mark=None):
+        self.series, self.color, self.mark = list(series), color, mark
         self.hover = None
         self.update()
 
@@ -4155,6 +4224,15 @@ class AreaChart(QWidget):
             p.setPen(QColor(th["muted"]))
             p.drawText(QRectF(x0 + w + 10, y - 8, 40, 16), Qt.AlignLeft | Qt.AlignVCenter,
                        ("%g" % (st * k)))
+        if self.mark and len(pts) > 1:
+            gap = w / (len(pts) - 1) / 2.0
+            xa = max(x0, pts[self.mark[0]].x() - gap)
+            xb = min(x0 + w, pts[self.mark[1]].x() + gap)
+            band = QColor(th["text"])
+            band.setAlpha(26)
+            p.setPen(Qt.NoPen)
+            p.setBrush(band)
+            p.drawRoundedRect(QRectF(xa, y0 - 4, xb - xa, h + 4), 5, 5)
         # the area: the line's colour fading to nothing at the bottom
         path = QPainterPath(QPointF(pts[0].x(), y0 + h))
         for pt in pts:
@@ -4174,6 +4252,17 @@ class AreaChart(QWidget):
         for a, b in zip(pts, pts[1:]):
             p.drawLine(a, b)
         n = len(self.series)
+        if n <= 5:                   # few weeks: each one with its dot and value
+            for (_l, v), pt in zip(self.series, pts):
+                p.setPen(Qt.NoPen)
+                p.setBrush(col)
+                p.drawEllipse(pt, 3.5, 3.5)
+                if self.hover is None:
+                    p.setPen(QColor(th["text"]))
+                    tx = min(max(pt.x() - 30, 0), x0 + w + 8 - 60)
+                    al = (Qt.AlignLeft if tx > pt.x() - 30 + 1 else
+                          Qt.AlignRight if tx < pt.x() - 30 - 1 else Qt.AlignHCenter)
+                    p.drawText(QRectF(tx, pt.y() - 22, 60, 16), al | Qt.AlignVCenter, fmt_num(v))
         step = max(1, int(math.ceil(n / 8.0)))
         p.setPen(QColor(th["muted"]))
         right = -1e9

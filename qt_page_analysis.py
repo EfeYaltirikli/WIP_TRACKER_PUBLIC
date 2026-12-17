@@ -20,13 +20,14 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QComboBox, QMessageBox, QFi
 
 from wip_core import (ALL, APP_TITLE, UNKNOWN, enrich, export_to_excel,
                       fmt_hour, iso_year_week, lookups, norm_text, parse_date,
-                      run_analysis_cached, save_prefs, serial_history, totals_by_part,
+                      run_analysis_cached, save_prefs, NO_SERIAL, serial_history, totals_by_part,
                       week_offset, allowed_part_keys, time_mode_to_date_range)
 from qt_widgets import (ctx, ModuleCard, DataTable, FilterBar, Toggle, Seg, label, button, hbox,
                         MultiSelect, ZoomControl, MetricBox, autofit_columns, ModuleGrid,
                         page_layout, page_head, export_button, FlowLayout, note_ink,
                         table_spec, export_tables, export_view_dialog, plain_text,
-                        Inspector, AreaChart, weekly_series, with_inspector, fmt_num)
+                        Inspector, AreaChart, weekly_series, with_inspector, fmt_num,
+                        rework_history, history_mark)
 from PySide6.QtWidgets import QFrame, QHBoxLayout
 
 BASE_COLUMNS = [
@@ -178,11 +179,24 @@ class Page(QWidget):
         self.insp_chart = AreaChart(190)
         self.insp_chart_lbl = self.insp.section("")
         self.insp.extra.addWidget(self.insp_chart_lbl)
+        # 2.7.1: the chart does not follow the date filter (the other
+        # filters hold) - one week on screen is read against those before
+        self.insp_range = Seg([("4W", "4"), ("12W", "12"), ("1Y", "52")], "4",
+                              slot=self.paint_chart)
+        self.insp_range.setToolTip("How many weeks the chart shows, up to the week the date filter "
+                                   "ends in.\nThe date filter does not cut it; its own weeks are "
+                                   "shaded. Every other filter applies.")
+        self.insp.extra.addWidget(self.insp_range)
         self.insp.extra.addWidget(self.insp_chart)
         self.insp_wf = button("Open in Waterfall", slot=self.open_in_waterfall)
         self.insp_wf.setToolTip("The serial's part on the Waterfall page, the serial picked")
         self.insp_wf.hide()
         self.insp.foot.addWidget(self.insp_wf, 1)
+        self.insp_trav = button("Show traveler", slot=self.open_traveler)
+        self.insp_trav.setToolTip("The serial's operations from top to bottom: lead time, "
+                                  "who completed each one, on which machine")
+        self.insp_trav.hide()
+        self.insp.foot.addWidget(self.insp_trav, 1)
         self.insp_rec = None
         self.row_recs, self.row_box = {}, {}
         page_head(outer, "RW Analysis", "Rework records and per-serial history", mods,
@@ -352,7 +366,7 @@ class Page(QWidget):
             from_m = b.machine_serials(d1, d2, part_keys=scope)
             if from_m is not None:
                 chosen = b.get_serials()
-                f["serials"] = sorted((chosen & from_m) if chosen else from_m)
+                f["serials"] = sorted((chosen & from_m) if chosen else from_m) or NO_SERIAL
         return f
 
     # ---------------------------------------------------------------
@@ -920,29 +934,44 @@ class Page(QWidget):
             return res["records"]
         return [x for _k, recs in self.regroup(res) for x in recs]
 
-    def _end_week(self, res):
-        ks = []
-        for x in res["records"]:
-            try:
-                ks.append((int(x.get("iso_year")), int(x.get("iso_week"))))
-            except (TypeError, ValueError):
-                pass
-        return max(ks) if ks else None
+    def paint_chart(self):
+        """The weekly chart: the operation picked, else every entry - week
+        by week, whatever the date filter shows (2.7.1).  Column filters
+        hold too, but for the week and the date."""
+        res = self.current.get("result")
+        rec = self.insp_rec
+        n = int(self.insp_range.get())
+        if not res:
+            self.insp_chart.set_series([])
+            self.insp_chart_lbl.setText("")
+            return
+        sel = [(GROUP_FIELDS[a], v) for a, v in self.col_filters.items()
+               if a in GROUP_FIELDS and a not in ("FW WEEK", "RW DATE")]
+        f = dict(res["filters"], need_cause_details=any(k.startswith("cause_") and k not in
+                                                        ("cause_op", "cause_op_desc") for k, _v in sel))
+        hist = rework_history(self.bar, f, n)
+        recs = [r for r in hist["records"]
+                if all(("" if r.get(k) is None else str(r.get(k))) in ok for k, ok in sel)]
+        what, col = "ALL REWORK", None
+        if rec is not None:
+            op = str(rec.get("reject_op") or "")
+            recs = [r for r in recs if str(r.get("reject_op") or "") == op]
+            what, col = "THIS OPERATION", "#FF453A"
+        series = weekly_series(recs, n, end=hist["end"])
+        self.insp_chart_lbl.setText("%s · RW HOURS PER WEEK" % what)
+        self.insp_chart.set_series(series, color=col, mark=history_mark(hist, len(series)))
 
     def inspect_none(self, res):
         """Nothing picked: every entry the filters pass, week by week."""
         self.insp_rec = None
         self.insp_wf.hide()
-        if not res or not res["records"]:
-            self.insp.show_empty("REWORK", "No entries")
-            self.insp_chart.set_series([])
-            self.insp_chart_lbl.setText("")
-            return
-        recs = self.shown_records(res)
+        self.insp_trav.hide()
+        if res is None:
+            self.current["result"] = None
+        self.paint_chart()
+        recs = self.shown_records(res) if res else []
         if not recs:
             self.insp.show_empty("REWORK", "No entries")
-            self.insp_chart.set_series([])
-            self.insp_chart_lbl.setText("")
             return
         hrs = sum(x["rw_hour"] for x in recs)
         self.insp.set_rows("ALL ENTRIES SHOWN", "%s h rework" % fmt_hour(hrs), [
@@ -951,8 +980,6 @@ class Page(QWidget):
             ("Serials", len({x.get("serial_key") or norm_text(x["serial_no"]) for x in recs})),
             ("Time frame", self.bar.time_label(self.bar.filters())),
         ])
-        self.insp_chart_lbl.setText("RW HOURS · 12 WEEKS")
-        self.insp_chart.set_series(weekly_series(recs, 12, end=self._end_week(res)))
 
     def inspect(self, rec, res=None, box=None):
         res = res or self.current.get("result")
@@ -972,11 +999,15 @@ class Page(QWidget):
             ("Cause machine", rec.get("cause_machine") or UNKNOWN),
         ] + ([("Box total (closed)", "%s h · %d entries" % (fmt_hour(box[2]), box[1]))]
              if box and box[1] > 1 else []))
-        recs = [x for x in (self.shown_records(res) if res else []) if str(x.get("reject_op") or "") == op]
-        self.insp_chart_lbl.setText("THIS OPERATION · 12 WEEKS · ALL ENTRIES SHOWN")
-        self.insp_chart.set_series(weekly_series(recs, 12, end=self._end_week(res) if res else None),
-                                   color="#FF453A")
+        self.paint_chart()
         self.insp_wf.setVisible("waterfall_show_serial" in ctx.hooks)
+        self.insp_trav.show()
+
+    def open_traveler(self):
+        rec = self.insp_rec
+        if rec is not None:
+            from qt_page_waterfall import show_traveler
+            show_traveler(rec.get("serial_no"), rec.get("part_no"))
 
     def open_in_waterfall(self):
         rec = self.insp_rec

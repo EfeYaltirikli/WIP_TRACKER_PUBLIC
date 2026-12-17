@@ -4952,16 +4952,19 @@ class Database:
        Only the rework rows take part in the analysis, so the zero rows never
        slow it down; they are only consulted through an indexed lookup.
 
-       ADDING to what is already stored works by DATE, not by comparing
-       rows: every date present in the new file is cleared out of the
-       database first, and the file's own rows go in whole.  Comparing
+       ADDING to what is already stored works by PART AND DATE, not by
+       comparing rows: for every part number in the new file, the dates
+       present in the file are cleared out of the database first, and the
+       file's own rows go in whole.  (2.7.1: parts that are not in the
+       file keep their rows; until then whole days were cleared, whoever
+       they belonged to.)  Comparing
        rows field by field looked safe but was not - a booking that had
        since been corrected in SAP counted as "different" and was added
        alongside the old one, while a re-exported row that had changed in
        some field nobody looks at silently doubled up.  Replacing whole
        days is something you can reason about: after the import, those
-       days read exactly as the file says, and every other day is
-       untouched.
+       parts read on those days exactly as the file says, and every other
+       part and day is untouched.
 
        Rows are collected in memory and written with executemany in chunks;
        one statement per row is what made a 350,000 row file take minutes.
@@ -4980,10 +4983,15 @@ class Database:
        # reads a database with a hole in it - and an interrupted import
        # used to leave the deleted rows simply gone.
        wipe_all = bool(replace)
-       wipe_days = []
+       wipe_days, wipe_mats = [], []
        if not replace and skip_duplicates:
            wipe_days = sorted({r["rw_date"].isoformat() for r in records
                                if r.get("rw_date")})
+           # the parts in the file, spelled the way the SQL below does
+           mats = {r.get("material") for r in records}
+           wipe_mats = sorted(({norm_text(m) for m in mats}
+                               | {clean_str(m).replace(" ", "").upper() for m in mats})
+                              - {""})
            skip_duplicates = False
        limit = self.max_rw_hour()
        existing, existing_ops = {}, {}
@@ -5013,15 +5021,39 @@ class Database:
            _t = [time.perf_counter()]
            self.txn_begin()
            _t.append(time.perf_counter())
+           # 2.7.1: the serials an ADD touches - those on the days about to
+           # be replaced, and (after the insert) those of the new rows.
+           # A rebuild still owed from before, or a file that is a large
+           # part of the data, takes the full rebuild.
+           wf_pairs = None
+           if rebuild and wipe_days:
+               top = [self.conn.execute("SELECT COALESCE(MAX(id),0), COALESCE(MIN(id),0) "
+                                        "FROM %s" % t).fetchone() for t in ("ops", "rw")]
+               owed = self.conn.execute(
+                   "SELECT 1 FROM meta WHERE key IN "
+                   "('partdata_pending', 'partdata_rebuild_failed')").fetchone()
+               if not owed and len(records) * 3 < sum(t[0] - t[1] for t in top):
+                   _m = set(wipe_mats)
+                   wf_pairs = {p for p in self._wf_touched_pairs(days=wipe_days)
+                               if p[0] in _m}
+                   wf_top = (top[0][0], top[1][0])
            if wipe_all:
                self.wipe_rows("rw")
            for chunk in [wipe_days[i:i + 400]
                          for i in range(0, len(wipe_days), 400)]:
                ph = ",".join("?" * len(chunk))
-               self.conn.execute(
-                   "DELETE FROM rw WHERE rw_date IN (%s)" % ph, chunk)
-               self.conn.execute(
-                   "DELETE FROM ops WHERE op_date IN (%s)" % ph, chunk)
+               for mats in [wipe_mats[i:i + 400]
+                            for i in range(0, len(wipe_mats), 400)]:
+                   mh = ",".join("?" * len(mats))
+                   # the + keeps SQLite on the date index: a few days'
+                   # rows, not the parts' whole history over the network
+                   self.conn.execute(
+                       "DELETE FROM rw WHERE rw_date IN (%s) "
+                       "AND +material_key IN (%s)" % (ph, mh), chunk + mats)
+                   self.conn.execute(
+                       "DELETE FROM ops WHERE op_date IN (%s) "
+                       "AND +UPPER(REPLACE(material,' ','')) IN (%s)" % (ph, mh),
+                       chunk + mats)
            _t.append(time.perf_counter())
            # 2.6.1: each distinct value converted once (see value_memo)
            _cs = value_memo(clean_str)
@@ -5134,7 +5166,11 @@ class Database:
                _tw = time.perf_counter()
                self.conn.execute("SAVEPOINT wf_inline")
                try:
-                   wf_rows = self._wf_rebuild_part_data()
+                   if wf_pairs is not None:
+                       wf_pairs |= self._wf_touched_pairs(ids=wf_top)
+                       wf_rows = self._wf_update_part_data(wf_pairs)
+                   else:
+                       wf_rows = self._wf_rebuild_part_data()
                    self.conn.execute("DELETE FROM meta WHERE key IN "
                                      "('partdata_pending', 'partdata_rebuild_failed')")
                    self.conn.execute("RELEASE wf_inline")
@@ -5180,7 +5216,9 @@ class Database:
             delete_s=_t[2] - _t[1], prepare_s=_t[3] - _t[2],
             insert_s=_t[4] - _t[3] - wf_s, waterfall_s=wf_s, commit_s=_t[5] - _t[4],
             version_s=_t[6] - _t[5], db_mb=file_mb(self.path),
-            with_waterfall=bool(rebuild), read_ahead_wait_s=_ra_wait)
+            with_waterfall=(bool(rebuild) if wf_pairs is None
+                            else "%d serials" % len(wf_pairs)),
+            read_ahead_wait_s=_ra_wait)
        out = {"loaded": loaded, "skipped": skipped, "duplicates": dup,
               "no_date": no_date, "ops": ops_loaded, "removed": removed}
        if rebuild:
@@ -6622,8 +6660,62 @@ class Database:
        self._after_bump()
        return n
 
+   # 2.7.1: ADDING a file touches the serials in it and no others, so only
+   # their rows of the waterfall table are worked out again - with the very
+   # same statement as the full rebuild.  One week added on the share used
+   # to rewrite the whole table (67 s + most of a 34 s commit).
+   WF_SERIAL_CHUNK = 150
+
+   def _wf_touched_pairs(self, days=None, ids=None):
+       """{(material key, serial key)} booked on `days`, or in the rows
+       stored after `ids` = (highest ops id, highest rw id)."""
+       ops_sql = ("SELECT DISTINCT UPPER(REPLACE(material,' ','')), serial_key "
+                  "FROM ops WHERE serial_key<>'' AND ")
+       rw_sql = ("SELECT DISTINCT UPPER(REPLACE(material,' ','')), "
+                 "UPPER(REPLACE(serial_no,' ','')) FROM rw WHERE serial_no<>'' AND ")
+       out = set()
+       if ids is not None:
+           for sql, top in ((ops_sql, ids[0]), (rw_sql, ids[1])):
+               out.update(tuple(r) for r in self.conn.execute(sql + "id > ?", (top,)))
+       for i in range(0, len(days or ()), 400):
+           chunk = days[i:i + 400]
+           ph = ",".join("?" * len(chunk))
+           out.update(tuple(r) for r in self.conn.execute(
+               ops_sql + "op_date IN (%s)" % ph, chunk))
+           out.update(tuple(r) for r in self.conn.execute(
+               rw_sql + "rw_date IN (%s)" % ph, chunk))
+       return out
+
+   def _wf_update_part_data(self, pairs):
+       """The waterfall rows of these (material key, serial key) pairs made
+       anew from rw / ops; every other row is left as it stands."""
+       pairs = sorted(pairs, key=lambda p: (p[1] or "", p[0] or ""))
+       self.conn.executemany(
+           "DELETE FROM wf_part_data WHERE material_key=? AND serial_key=?", pairs)
+       for i in range(0, len(pairs), self.WF_SERIAL_CHUNK):
+           self._wf_fill_part_data(pairs[i:i + self.WF_SERIAL_CHUNK])
+       return self.conn.execute(
+           "SELECT COUNT(*) n FROM wf_part_data").fetchone()["n"]
+
    def _wf_rebuild_part_data(self):
        self.conn.execute("DELETE FROM wf_part_data")
+       self._wf_fill_part_data()
+       return self.conn.execute(
+           "SELECT COUNT(*) n FROM wf_part_data").fetchone()["n"]
+
+   def _wf_fill_part_data(self, pairs=None):
+       """wf_part_data's rows from rw / ops: all of them, or those of
+       `pairs` only (their old rows already deleted)."""
+       only_ops = only_rw = only_pair = ""
+       params = []
+       if pairs is not None:
+           serials = sorted({p[1] for p in pairs})
+           ph = ",".join("?" * len(serials))
+           only_ops = " AND serial_key IN (%s)" % ph
+           only_rw = " AND UPPER(REPLACE(serial_no,' ','')) IN (%s)" % ph
+           only_pair = (" AND (material_key, serial_key) IN (VALUES %s)"
+                        % ",".join(["(?,?)"] * len(pairs)))
+           params = serials + serials + [v for p in pairs for v in p]
        # THE SEQUENCE IS PART OF THE KEY.  280/1 and 280/3 are separate
        # pieces of work with their own standard times, so their hours are
        # summed separately; adding them together made one of them look
@@ -6671,7 +6763,7 @@ class Database:
            "              ELSE COALESCE(mach_hour,0) END mach_p,"
            "         CASE WHEN COALESCE(setup,0)<>0 THEN 0"
            "              ELSE COALESCE(lab_hour, tot_hour, 0) END tot_p"
-           "  FROM ops WHERE serial_key<>'' AND op_key<>''"
+           "  FROM ops WHERE serial_key<>'' AND op_key<>''" + only_ops +
            "  UNION ALL"
            "  SELECT material, UPPER(REPLACE(material,' ','')) material_key,"
            "         serial_no,"
@@ -6684,11 +6776,9 @@ class Database:
            # whatever its X says.  It used to count: MAX(last_x) ran over
            # both tables, so an X on a rework row finished the operation.
            "         0 kapanis, 0.0 ilerleme, 0.0 mach_p, 0.0 tot_p"
-           "  FROM rw WHERE serial_no<>'' AND reject_op<>''"
-           ") WHERE dt IS NOT NULL AND dt<>'' "
-           "GROUP BY material_key, serial_key, opac, seq")
-       return self.conn.execute(
-           "SELECT COUNT(*) n FROM wf_part_data").fetchone()["n"]
+           "  FROM rw WHERE serial_no<>'' AND reject_op<>''" + only_rw +
+           ") WHERE dt IS NOT NULL AND dt<>'' " + only_pair +
+           "GROUP BY material_key, serial_key, opac, seq", params)
 
    def wf_import_traveler(self, routes, display, replace=True):
        """
@@ -7967,6 +8057,8 @@ def run_analysis(db, f):
    # Week labels on the page's own week start (see build_time_clause).
    if f.get("wk_day") is not None:
        relabel_weeks(records, int(f["wk_day"]))
+   if f.get("records_only"):
+       return records              # 2.7.1: the weekly charts need no more
 
    tick("Analysing...   grouping %s records" % f"{len(records):,}")
    groups = {}
@@ -8676,6 +8768,12 @@ def totals_by_part(db, f):
        out.append(rec)
    out.sort(key=lambda x: -x["hour"])
    return out
+
+
+# 2.7.1: the "serials" filter when a filter (MACHINES) matched nothing.  An
+# empty list means "not filtered", so a filter with no match used to show
+# every entry; this is a key no serial number can have.
+NO_SERIAL = ["\x00NONE"]
 
 
 def all_parts_totals(db, f):
@@ -12528,6 +12626,139 @@ def step_completion_dates(route, opmap, done):
        elif _uretim_dt(rec):
            out[i] = (_uretim_dt(rec), False)
    return out
+
+
+def serial_traveler(db, serial_no, part_hint=""):
+   """2.7.1: ONE SERIAL DOWN ITS TRAVELER, top to bottom - what was done at
+   each operation, when, by whom and on which machine.
+
+   Done / waiting / on the machine is the waterfall's own answer (a
+   WFAnalyzer without any filter).  LEAD TIME is the lead time rule:
+   from the completion of the operation booked before this one to this
+   operation's completion, in clock hours; the first one is counted from
+   the serial's start (lead_route_start), so the figures add up to the
+   total.  Bookings out of order (a negative gap) show no figure.
+
+   COMPLETED BY / MACHINE: the production booking that carries the closing
+   X; with no X, the operation's last production booking.
+
+   Returns None when nothing is stored for the serial, else
+   {"serial", "part", "part_key", "status", "total", "steps": [{"op",
+   "desc", "state", "lead", "start", "when", "closed", "emp_no", "emp_name",
+   "wc", "machine", "hours", "rework", "on_route"}]}."""
+   sk = norm_text(serial_no)
+   mats = [r["material_key"] for r in db.conn.execute(
+       "SELECT material_key, MAX(dt) d FROM wf_part_data WHERE serial_key=? "
+       "GROUP BY material_key ORDER BY d DESC", (sk,))]
+   if not sk or not mats:
+       return None
+
+   def same(a, b):
+       return a == b or (min(len(a), len(b)) >= 6
+                         and (a.startswith(b) or b.startswith(a)))
+   # the hint: a part number, or a merged part's key
+   hint = norm_text(part_hint)
+   hinted = [m for m in mats if hint and same(m, hint)]
+   names = dict(db.wf_parts(False))
+   names.update(db.wf_parts(True))
+   pk = hint if hint in names and set(mats) & set(db.wf_resolve_material_keys(hint)) else None
+   mk = (hinted or mats)[0]
+   if pk is None:
+       pk = mk if mk in names else next(
+           (k for k in names if mk in db.wf_resolve_material_keys(k)), None)
+   keys = set(db.wf_resolve_material_keys(pk)) if pk else {mk}
+   an = WFAnalyzer(db)
+   an.set_only_serial_keys({sk})
+   res = an.analyze(pk) if pk else {"route": [], "rows": []}
+   row = res["rows"][0] if res["rows"] else None
+   route = res["route"]
+   if row is not None:
+       opmap = row["opmap"]
+   else:
+       opmap = {r["step"]: r for r in db.wf_part_data_for(pk or mk)
+                if r["serial_key"] == sk}
+   done = set(row["done_positions"]) if row else set()
+
+   ph = ",".join("?" * len(keys))
+   books = {}
+   for r in db.conn.execute(
+           "SELECT op_key, COALESCE(seq,'') seq, wc_code, wc_desc, emp_no, emp_name, "
+           "COALESCE(last_x,0) x, COALESCE(setup,0) st, COALESCE(entry_dt, op_date) dt, 0 rw "
+           "FROM ops WHERE serial_key=? AND UPPER(REPLACE(material,' ','')) IN (%s) "
+           "UNION ALL "
+           "SELECT reject_op, COALESCE(seq,''), wc_code, wc_desc, emp_no, emp_name, "
+           "0, 0, COALESCE(entry_dt, rw_date), 1 FROM rw "
+           "WHERE UPPER(REPLACE(serial_no,' ',''))=? AND material_key IN (%s)" % (ph, ph),
+           [sk] + sorted(keys) + [sk] + sorted(keys)):
+       books.setdefault(step_key(r["op_key"], r["seq"]), []).append(r)
+
+   def who(step, closed):
+       """The closing booking: X first, then production, then setup, then rework."""
+       b = books.get(step)
+       if not b:
+           return None
+       return max(b, key=lambda r: (bool(closed and r["x"] and not r["st"]),
+                                    not r["rw"], not r["st"], r["dt"] or ""))
+
+   first = route_step(route[0]) if route else None
+   start, _st, start_is_first = lead_route_start(opmap, first)
+   steps, prev, last_x, used = [], None, None, set()
+
+   def line(step, op, desc, state, rec, lead, at_start, closed, on_route):
+       b = who(step, closed)
+       return {"op": op, "desc": desc or "", "state": state, "lead": lead,
+               "start": at_start,
+               "when": (lead_x_dt(rec) or lead_done_dt(rec)) if rec else None,
+               "closed": closed,
+               "emp_no": (b["emp_no"] or "") if b else "",
+               "emp_name": (b["emp_name"] or "") if b else "",
+               "wc": (b["wc_code"] or "") if b else "",
+               "machine": (b["wc_desc"] or "") if b else "",
+               "hours": lead_cut_hours(rec) if rec else 0.0,
+               "rework": (rec.get("rework") or 0.0) if rec else 0.0,
+               "on_route": on_route}
+   for i, c in enumerate(route):
+       step = route_step(c)
+       rec = opmap.get(step)
+       used.add(step)
+       x = lead_x_dt(rec)
+       lead, at_start = None, False
+       if x is not None:
+           if prev is None and start_is_first and i == 0:
+               at_start = True
+           else:
+               base = prev if prev is not None else start
+               if base is not None and x >= base:
+                   lead = (x - base).total_seconds() / 3600.0
+           last_x = x if last_x is None else max(last_x, x)
+       if i in done:
+           state = "done" if rec else "no booking"
+       elif row and i == row.get("running_pos"):
+           state = "on machine"
+       elif rec:
+           state = "booked"
+       elif row and row.get("here_pos") is not None and i == row["here_pos"]:
+           state = "waiting"
+       else:
+           state = ""
+       steps.append(line(step, c.get("label") or str(c["op"]), c.get("desc"), state, rec,
+                         lead, at_start, bool(rec and rec.get("x_dt")), True))
+       if rec:
+           prev = lead_done_dt(rec)
+   descs = db.op_desc_map_for({pk} if pk else set())
+   for step, rec in sorted(opmap.items(),
+                           key=lambda kv: _adim_sirasi(kv[1]["opac"], kv[1].get("seq"))):
+       if step not in used:
+           steps.append(line(step, step, descs.get(op_key(rec["opac"])),
+                             "not on traveler" if route else "booked", rec, None, False,
+                             bool(rec.get("x_dt")), False))
+   total = None
+   if start is not None and last_x is not None and last_x >= start:
+       total = (last_x - start).total_seconds() / 3600.0
+   shown = next((r["serial"] for r in opmap.values()), serial_no)
+   return {"serial": shown, "part": names.get(pk, mk), "part_key": pk,
+           "status": row["status"] if row else "", "total": total,
+           "start": start, "row": row, "steps": steps}
 
 
 class WFAnalyzer:
