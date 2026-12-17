@@ -1,4 +1,4 @@
-WIP TRACKER 2.8.0 - YENI TASARIM (Qt / PySide6)
+WIP TRACKER 2.8.1 - YENI TASARIM (Qt / PySide6)
 =============================================
 
 Bu surum ekranlari bastan yeni tasarimla (Qt) kurar.  Veri, hesaplar ve
@@ -118,6 +118,18 @@ eski surumle yan yana calisabilir.
   qt_forecast_tools.py Forecast > Tool need (2.5.0)
   qt_page_acc.py       Custom Analysis
   qt_page_settings.py  Data & Settings (ADMIN bolumu yalniz admin/co-admin)
+
+
+================================================================================
+2.8.1  -  CAUSE OP RENKLERI (17.12.2026)
+--------------------------------------------------------------------------------
+  * Cause Op renkleri Bottleneck kuraliyla: digerlerinden cok yuksek olan
+    (ortancanin 4 katindan fazla) MOR; kalanlar kendi icinde yesil -
+    sari - kirmizi.  Liste, work centre, Per part kutulari ve modullerin
+    kendi Excel'i ayni renkte.  Sayilar DEGISMEDI.
+  * Kucuk cizgi artik yanindaki kutunun renginde (once son iki haftaya
+    gore kirmizi / yesildi).  Listenin altinda renk aciklamasi var.
+  * Yeniden derleme GEREKMEZ: .py dosyalarini code klasorune yapistirin.
 
 
 ================================================================================

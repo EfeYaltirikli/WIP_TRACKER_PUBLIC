@@ -68,6 +68,21 @@ def heat_scale(values, outlier_factor=4.0):
     return min(normal), max(normal), threshold
 
 
+def heat_of(values):
+    """2.8.1: the colour rule of Bottleneck for a list of hours: what is far
+    above the rest (over 4 times the median) is purple and left out of the
+    scale; the others run green -> red among themselves.  -> colour(value)"""
+    values = [float(v or 0) for v in values]
+    _lo, hi, out_t = heat_scale(values)
+
+    def colour(v):
+        v = float(v or 0)
+        if out_t is not None and v > out_t:
+            return OUTLIER_COLOR
+        return heat_color(v / hi if hi else 0.0)
+    return colour
+
+
 FLAG_KINDS = ("teco", "mrb", "mrbent", "scrap", "removed", "repair", "note", "fixed")
 FLAG_KIND_TITLE = {"teco": "TECO", "mrb": "MRB", "mrbent": "MRB ENTERED",
                    "scrap": "SCRAP", "removed": "REMOVED", "repair": "REPAIR",
@@ -4696,8 +4711,10 @@ class OpList(QWidget):
                 mx = max(trend) or 1.0
                 pts = [QPointF(sx + k * spark_w / (len(trend) - 1),
                                y + rh - 12 - (rh - 24) * v / mx) for k, v in enumerate(trend)]
-                up = trend[-1] >= trend[-2]
-                p.setPen(QPen(QColor("#FF453A" if up else "#30D158"), 1.5))
+                # 2.8.1: the colour of its own pill (it was red / green by the
+                # last two weeks, beside a pill of another colour)
+                p.setPen(QPen(QColor(mix(pcol or th["accent"], "#FFFFFF", 0.35)
+                                     if th["name"] == "night" else pcol or th["accent"]), 1.5))
                 for a, b in zip(pts, pts[1:]):
                     p.drawLine(a, b)
             # the hours on its pill

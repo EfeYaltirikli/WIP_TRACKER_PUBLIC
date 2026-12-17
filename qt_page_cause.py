@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QMessageBox, Q
 from wip_core import (ALL, UNKNOWN, all_parts_totals, export_cause_to_excel,
                       fmt_hour, run_analysis_cached, save_prefs, unit_key)
 from qt_widgets import (ctx, Splitter, ModuleCard, DataTable, FilterBar, Toggle, label, ZoomControl,
-                        MetricBox, heat_color, BarList, ModuleGrid, page_layout, page_head,
+                        MetricBox, heat_of, HeatLegend, BarList, ModuleGrid, page_layout, page_head,
                         export_button, ViewMemory, export_tables, export_view_dialog, OpList, AreaChart,
                         Seg, weekly_series, fmt_num, mix, rework_history, history_mark)
 from qt_page_analysis import part_tag
@@ -134,6 +134,8 @@ class Page(QWidget):
         for card, t in ((self.overall, self.overall_box), (self.detail, self.detail_t),
                         (self.wc, self.wc_t)):
             card.content_lay.addWidget(t)
+            if card is self.overall:
+                card.content_lay.addWidget(HeatLegend())     # 2.8.1
             card.content_lay.addStretch(1)
         # v69 (CA1): overall | per part side by side with a handle between,
         # the work centre list under them; a closed module gives its room
@@ -317,12 +319,13 @@ class Page(QWidget):
             items = []
             wsorted = sorted(agg["workcenter"].items(), key=lambda kv: -kv[1]["hour"])
             wmax = wsorted[0][1]["hour"] if wsorted else 1.0
+            hue = heat_of([e["hour"] for _d, e in wsorted])
             for desc, e in wsorted:
                 frac = (e["hour"] / gh) if gh else 0.0
                 items.append((desc, e["hour"] / wmax if wmax else 0.0, "%s parts · %s h · %.0f%%"
                               % (len(e["units"]), fmt_hour(e["hour"]), frac * 100),
                               ", ".join(sorted(e["codes"])),
-                              heat_color(e["hour"] / wmax if wmax else 0.0)))
+                              hue(e["hour"])))
             self.wc_t.set_items(items)
         # detail rows (the Excel sheet keeps every cause behind each tile)
         by_part = agg["breakdown"]
@@ -452,13 +455,13 @@ class Page(QWidget):
             past.setdefault(self.op_of(r), []).append(r)
         self._end_wk = hist["end"]
         self._op_recs, self._op_tot, self._gh, self._gp = by_ck, dict(top), gh, gp
-        top_h = top[0][1]["hour"] if top else 1.0
+        self._hue = hue = heat_of([e["hour"] for _ck, e in top])
         items = []
         for ck, e in top:
             frac = (e["hour"] / gh) if gh else 0.0
             trend = [v for _l, v in weekly_series(past.get(ck, []), 12, end=self._end_wk)]
             items.append((ck, "op %s" % ck[0], str(ck[1] or ""), "%s h" % fmt_hour(e["hour"]),
-                          heat_color(e["hour"] / top_h if top_h else 0.0), trend,
+                          hue(e["hour"]), trend,
                           "%s h · %.0f%% of rework · %s parts (%.1f%% of parts)"
                           % (fmt_hour(e["hour"]), frac * 100, len(e["units"]),
                              (len(e["units"]) / gp * 100.0) if gp else 0.0)))
@@ -496,8 +499,7 @@ class Page(QWidget):
         self.ov_share.setText("%.0f%% of all rework" % share)
         rng = self.ov_range.get()
         n = None if rng == "all" else int(rng)
-        mx = max(v["hour"] for v in self._op_tot.values())
-        col = heat_color(e["hour"] / mx if mx else 0.0)
+        col = self._hue(e["hour"])
         hist = rework_history(self.bar, self._flt, n)
         series = weekly_series([r for r in hist["records"]
                                 if self.op_of(r) == ck], n, end=hist["end"])
@@ -526,7 +528,7 @@ class Page(QWidget):
         op_list = sorted(ops, key=lambda o: (len(str(o)), str(o)))
         cols = [("PART", 120)] + [(str(o), 52) for o in op_list]
         drows, dbg, dfg, tips, plain = [], {}, {}, {}, set()
-        hmax = max([rej["hour"] for rejs in by_part.values() for rej in rejs.values()] or [1.0])
+        hue = heat_of([rej["hour"] for rejs in by_part.values() for rej in rejs.values()])
         for ri, part_no in enumerate(sorted(by_part)):
             line = [part_no]
             cells = {rk[0]: (rk, rej) for rk, rej in by_part[part_no].items()}
@@ -534,7 +536,7 @@ class Page(QWidget):
                 if o in cells:
                     rk, rej = cells[o]
                     line.append(fmt_hour(rej["hour"]))
-                    dbg[(ri, ci)] = heat_color(rej["hour"] / hmax if hmax else 0)
+                    dbg[(ri, ci)] = hue(rej["hour"])
                     dfg[(ri, ci)] = "#FFFFFF"
                     causes = sorted(rej["causes"].items(), key=lambda kv: -kv[1]["hour"])
                     tips[(ri, ci)] = "%s  ·  reject op %s %s\n" % (part_no, rk[0], rk[1]) + "\n".join(
@@ -575,8 +577,8 @@ class Page(QWidget):
         rows = self.last["reject" if by == "reject" else "overall"]
         if not rows:
             return None
-        hmax = max([float(r[4]) for r in rows] or [1.0]) or 1.0
-        cbg = {(i, 4): heat_color(float(r[4]) / hmax) for i, r in enumerate(rows)}
+        hue = heat_of([r[4] for r in rows])
+        cbg = {(i, 4): hue(r[4]) for i, r in enumerate(rows)}
         return self._spec("CAUSE OP - OVERALL %s OP SHARE" % by.upper(), self._note(),
                           REJECT_COLS if by == "reject" else OVERALL_COLS, rows,
                           ["a" if i % 2 == 0 else "b" for i in range(len(rows))], cell_bg=cbg)
@@ -595,8 +597,8 @@ class Page(QWidget):
         rows = self.last["workcenter"]
         if not rows:
             return None
-        hmax = max([float(r[3]) for r in rows] or [1.0]) or 1.0
-        cbg = {(i, 3): heat_color(float(r[3]) / hmax) for i, r in enumerate(rows)}
+        hue = heat_of([r[3] for r in rows])
+        cbg = {(i, 3): hue(r[3]) for i, r in enumerate(rows)}
         return self._spec("CAUSE OP - BY REWORK WORK CENTRE", self._note(), WORKCENTER_COLS, rows,
                           ["a" if i % 2 == 0 else "b" for i in range(len(rows))], cell_bg=cbg)
 
