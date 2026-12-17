@@ -2231,8 +2231,9 @@ def flag_kind_in(kind, kinds):
 # thousands of them.  On the desktop the same program is quick.
 #
 # So the data is brought to this computer ONCE.  The whole file is copied
-# into "WIP TRACKER LOCAL COPY" on the Desktop (one sequential read of the
-# share - the fastest thing a share can do; see mirror_default_dir), and from then on every SELECT that only
+# into %LOCALAPPDATA%\WIP TRACKER (one sequential read of the share - the
+# fastest thing a share can do; see mirror_default_dir; on the Desktop
+# before 2.7.4), and from then on every SELECT that only
 # touches the big DATA tables is answered from the copy:
 #
 #     rw, ops, wf_part_data, shipment, discarded, parts, comp, wf_traveler
@@ -2263,7 +2264,7 @@ MIRROR_NEVER = frozenset(("meta", "serial_flags", "user_note", "app_user", "layo
                           "layout_item", "agg_cache", "app_session", "sqlite_master",
                           "sqlite_sequence", "sqlite_temp_master", "sess", "temp",
                           "main", "pragma_table_info"))
-MIRROR_FOLDER = "WIP TRACKER LOCAL COPY"
+MIRROR_FOLDER = "WIP TRACKER LOCAL COPY"     # its name on the Desktop, before 2.7.4
 MIRROR_OLD_DIR = os.path.join(APP_DIR, "local_copy")     # where 2.3.0 first put it
 MIRROR_NOTE = "BU KLASOR SILINEBILIR - READ ME.txt"
 MIRROR_NOTE_TEXT = (
@@ -2300,20 +2301,74 @@ def desktop_dir():
 
 
 def mirror_default_dir():
-   """Where the local copy is kept: a folder ON THE DESKTOP, in plain
-   sight, so whoever it bothers can see what it is and delete it.
-
-   A Desktop that is synced to OneDrive is the exception: every new copy
-   (hundreds of MB, after every upload) would be sent to the cloud, and
-   the production data with it.  The folder then goes into the user's own
-   folder instead (C:\\Users\\name) - still visible, not synced."""
+   """Where the local copy is kept (2.7.4): this account's own program data,
+   %LOCALAPPDATA%\\WIP TRACKER.  It was a folder on the Desktop until
+   then, and people did not want to see it there.  AppData\\Local and not
+   AppData\\Roaming: hundreds of MB of production data must neither follow
+   the account to other computers nor go to a cloud."""
    env = os.environ.get("WIP_LOCAL_COPY_DIR")
    if env:
       return env
-   desk = desktop_dir()
-   if desk and "onedrive" not in desk.lower():
-      return os.path.join(desk, MIRROR_FOLDER)
-   return os.path.join(os.path.expanduser("~"), MIRROR_FOLDER)
+   home = os.path.expanduser("~")
+   if os.name == "nt":
+      base = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+   elif sys.platform == "darwin":
+      base = os.path.join(home, "Library", "Application Support")
+   else:
+      base = os.path.join(home, ".local", "share")
+   return os.path.join(base, "WIP TRACKER")
+
+
+def mirror_visible_dirs():
+   """Where versions before 2.7.4 put the folder: the Desktop, or the
+   user's own folder when the Desktop was synced to OneDrive."""
+   out = [os.path.join(d, MIRROR_FOLDER)
+          for d in (desktop_dir(), os.path.expanduser("~")) if d]
+   here = os.path.normcase(os.path.abspath(MIRROR_DIR))
+   return [d for d in out if os.path.normcase(os.path.abspath(d)) != here]
+
+
+def mirror_leave_desktop():
+   """The old visible folder emptied and removed.  A finished copy in it is
+   MOVED (same disk: at once, nothing is copied from the share again) and
+   the timing log is carried over.  Only the program's own files are
+   touched: anything else somebody put there stays, and the folder with
+   it.  A file another open program still holds goes the next time."""
+   if os.path.normcase(os.path.abspath(MIRROR_DIR)) != os.path.normcase(
+         os.path.abspath(mirror_default_dir())) or os.environ.get("WIP_LOCAL_COPY_DIR"):
+      return                       # a folder of somebody's own choice (or a test's)
+   for d in mirror_visible_dirs():
+      try:
+         names = sorted(os.listdir(d))
+      except OSError:
+         continue
+      for n in names:
+         p = os.path.join(d, n)
+         try:
+            if re.match(r"^db_[0-9a-f]{12}_.*\.db(\.json)?$", n):
+               try:
+                  os.replace(p, os.path.join(MIRROR_DIR, n))
+               except OSError:     # another disk: a new copy is made anyway
+                  os.remove(p)
+            elif re.match(r"^db_[0-9a-f]{12}", n) or n == MIRROR_NOTE:
+               os.remove(p)
+            elif n in (TIMING_NAME, TIMING_NAME + ".old"):
+               with _TIMING_LOCK:
+                  new = os.path.join(MIRROR_DIR, n)
+                  with open(p, "rb") as f:
+                     text = f.read()
+                  if os.path.exists(new):
+                     with open(new, "rb") as f:
+                        text += f.read()
+                  with open(new, "wb") as f:
+                     f.write(text)
+                  os.remove(p)
+         except OSError:
+            pass
+      try:
+         os.rmdir(d)               # only when nothing is left in it
+      except OSError:
+         pass
 
 
 MIRROR_DIR = mirror_default_dir()
@@ -3096,6 +3151,10 @@ def mirror_housekeeping():
    except OSError:
       pass
    try:
+      mirror_leave_desktop()
+   except Exception:
+      pass                         # tidying up never stops the program
+   try:
       if (os.path.isdir(MIRROR_OLD_DIR)
             and os.path.abspath(MIRROR_OLD_DIR) != os.path.abspath(MIRROR_DIR)):
          import shutil
@@ -3395,7 +3454,7 @@ class Database:
            t0 = time.time()
            tmp = os.path.join(MIRROR_DIR, "%s.part" % base)
            try:
-               # the folder may have been deleted from the Desktop meanwhile
+               # the folder may have been deleted meanwhile
                os.makedirs(MIRROR_DIR, exist_ok=True)
                mirror_housekeeping()
                need = os.path.getsize(shared)

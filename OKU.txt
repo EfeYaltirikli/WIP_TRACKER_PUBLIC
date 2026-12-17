@@ -1,4 +1,4 @@
-WIP TRACKER 2.7.3 - YENI TASARIM (Qt / PySide6)
+WIP TRACKER 2.7.4 - YENI TASARIM (Qt / PySide6)
 =============================================
 
 Bu surum ekranlari bastan yeni tasarimla (Qt) kurar.  Veri, hesaplar ve
@@ -78,6 +78,20 @@ eski surumle yan yana calisabilir.
   qt_forecast_tools.py Forecast > Tool need (2.5.0)
   qt_page_acc.py       Custom Analysis
   qt_page_settings.py  Data & Settings (ADMIN bolumu yalniz admin/co-admin)
+
+
+================================================================================
+2.7.4  -  YEREL KOPYA ARTIK MASAUSTUNDE DEGIL (17.12.2026)
+--------------------------------------------------------------------------------
+  * Yerel kopya ve TIMING.txt artik gizli program klasorunde durur:
+        %LOCALAPPDATA%\WIP TRACKER
+    Acmak icin: Windows + R, bu adresi yapistirin, Enter.
+  * Masaustundeki "WIP TRACKER LOCAL COPY" klasoru ilk acilista kendiliginden
+    kaldirilir.  Icindeki kopya yeni yere TASINIR (yeniden kopyalanmaz),
+    TIMING.txt de tasinir.  Klasore kendiniz dosya koyduysaniz o dosya ve
+    klasor kalir.
+  * Her kullanici 2.7.4'e gecince kendi bilgisayarinda olur; eski surum
+    acilirsa masaustu klasorunu yeniden olusturur.
 
 
 ================================================================================
@@ -234,7 +248,7 @@ eski surumle yan yana calisabilir.
 --------------------------------------------------------------------------------
   * Hesaplar ve ekranlar DEGISMEDI.  Bu surum yalniz NEREDE zaman
     harcandigini olcer.
-  * Masaustundeki "WIP TRACKER LOCAL COPY" klasorune
+  * (2.7.4'ten beri %LOCALAPPDATA%\WIP TRACKER) "WIP TRACKER LOCAL COPY" klasorune
     "WIP TRACKER TIMING.txt" yazilir (bilgisayarin masaustu OneDrive
     altindaysa C:\Users\<ad>\WIP TRACKER LOCAL COPY).  Her satir:
     tarih, bilgisayar, adim, saniye, ayrintilar.
@@ -423,7 +437,8 @@ Ayrinti: HESAPLAMA_MANTIGI.txt BOLUM 0.0 ve sunum
     operasyonla baslayan gruplar) ve Waterfall AVG LEAD ayni kurali
     kullanir.  Onceden ilk operasyonu X'siz olan seride o operasyonun
     SON girisi aliniyor, hic girisi olmayan seri sayilmiyordu.
-  - KOPYA NEREDE: Masaustunde "WIP TRACKER LOCAL COPY" klasoru; program
+  - KOPYA NEREDE (2.7.4'ten beri %LOCALAPPDATA%\WIP TRACKER; eskiden):
+    Masaustunde "WIP TRACKER LOCAL COPY" klasoru; program
     kendisi olusturur, icinde ne oldugunu anlatan bir not dosyasi vardir.
     Program kapaninca kopya SILINMEZ (sonraki acilis hizli olsun diye).
     Rahatsiz ederse klasoru SILEBILIRSINIZ (program kapaliyken) - veri
