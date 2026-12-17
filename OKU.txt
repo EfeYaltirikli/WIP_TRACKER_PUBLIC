@@ -1,4 +1,4 @@
-WIP TRACKER 2.8.1 - YENI TASARIM (Qt / PySide6)
+WIP TRACKER 2.8.2 - YENI TASARIM (Qt / PySide6)
 =============================================
 
 Bu surum ekranlari bastan yeni tasarimla (Qt) kurar.  Veri, hesaplar ve
@@ -118,6 +118,15 @@ eski surumle yan yana calisabilir.
   qt_forecast_tools.py Forecast > Tool need (2.5.0)
   qt_page_acc.py       Custom Analysis
   qt_page_settings.py  Data & Settings (ADMIN bolumu yalniz admin/co-admin)
+
+
+================================================================================
+2.8.2  -  ACILISTAKI GEREKSIZ SORU (17.12.2026)
+--------------------------------------------------------------------------------
+  * Yeni surumun ilk acilisi surerken programa bir daha tiklaninca "The
+    last start of version ... did not finish" diye soruyordu.  Artik yalniz
+    acilis gercekten hata verdiyse sorar.
+  * Yeniden derleme GEREKMEZ: .py dosyalarini code klasorune yapistirin.
 
 
 ================================================================================

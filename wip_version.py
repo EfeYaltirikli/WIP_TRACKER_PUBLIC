@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """The version, and the fingerprint of each of its files: wip_start.py
 runs the files in the code folder only when they all belong together."""
-VERSION = "2.8.1"
+VERSION = "2.8.2"
 NEEDS_EXE = 1
 FILES = {
-    "qt_app.py": "77e138ebb0da6694",
+    "qt_app.py": "a16c11482454a6a5",
     "qt_auth.py": "04f69fe9f269f8bf",
     "qt_forecast_tools.py": "b3e7f17b5d5b21d5",
     "qt_page_acc.py": "fc313ba81eb865c1",

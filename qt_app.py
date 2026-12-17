@@ -1109,7 +1109,29 @@ def set_windows_taskbar_icon(win):
         traceback.print_exc()
 
 
+def start_mark(on):
+    """2.8.2: wip_start.py leaves a file "_tried" beside the code it runs
+    and asks "the last start did not finish" when a start finds one.  The
+    code has loaded by now, and what follows may take a while (the database
+    over the network): a second click meanwhile must not be asked.  So the
+    mark goes here, and is put back only when the start really fails."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if not getattr(sys, "wip_opened", None) or not os.path.isfile(
+            os.path.join(here, "wip_version.py")):
+        return                           # not started by wip_start.py from code
+    p = os.path.join(here, "_tried")
+    try:
+        if on:
+            with open(p, "w") as f:
+                f.write("1")
+        elif os.path.exists(p):
+            os.remove(p)
+    except OSError:
+        pass
+
+
 def main():
+    start_mark(False)
     try:
         return launch()
     except sqlite3.Error as e:
@@ -1138,6 +1160,7 @@ def main():
         return 1
     except Exception as e:
         traceback.print_exc()
+        start_mark(True)
         try:
             app = QApplication.instance() or QApplication(sys.argv)
             QMessageBox.critical(None, "WIP TRACKER", "The program could not start:\n\n%s" % e)

@@ -1,4 +1,4 @@
-WIP TRACKER 2.8.1
+WIP TRACKER 2.8.2
 
 Kaynak dosyalar dogrudan .py olarak buradadir (Code > Download ZIP).
 
