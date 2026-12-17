@@ -73,7 +73,8 @@ SETTINGS = ("settings", "Settings", "qt_page_settings", "Data & Settings")
 # The version under the name in the header (from v75 on: 2.0.1).
 #   x.y.Z  small fixes          x.Y.0  a middle-sized update
 #   X.0.0  a full renewal (interface or logic)
-VERSION = "2.7.6"
+# 2.8.0: kept in wip_version.py, with the list of the files (wip_start.py)
+from wip_version import VERSION
 # 2.6.0: how many pages the window is opening right now (nested opens
 # count), and whether a page is waiting for the background preparation -
 # then it must not pause (see show_page / wait_warm / start_warm)
@@ -996,6 +997,8 @@ def launch():
     app.installEventFilter(win.activity_filter)
     win.copy_timer.start(700)
     tp["window"] = time.perf_counter()
+    if getattr(sys, "wip_opened", None):     # 2.8.0: this code works here
+        sys.wip_opened()
     try:
         wip_core.tlog("startup: begin", None, version=VERSION,
                       db=db_path, db_mb=wip_core.file_mb(db_path),

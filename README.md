@@ -1,4 +1,9 @@
-WIP TRACKER 2.7.6
+WIP TRACKER 2.8.0
 
 Kaynak dosyalar dogrudan .py olarak buradadir (Code > Download ZIP).
-Kurulum ve derleme adimlari OKU.txt dosyasinda. Calistirilan dosya: qt_app.py
+
+GUNCELLEME (2.8.0 bir kere derlendikten sonra): tum .py dosyalarini
+exe'nin yanindaki  code  klasorune yapistirin, programi kapatip acin.
+
+DERLEME: OKU.txt bolum 3. Exe'ye derlenen dosya artik wip_start.py
+(qt_app.py degil).

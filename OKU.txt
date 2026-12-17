@@ -1,4 +1,4 @@
-WIP TRACKER 2.7.6 - YENI TASARIM (Qt / PySide6)
+WIP TRACKER 2.8.0 - YENI TASARIM (Qt / PySide6)
 =============================================
 
 Bu surum ekranlari bastan yeni tasarimla (Qt) kurar.  Veri, hesaplar ve
@@ -10,7 +10,8 @@ eski surumle yan yana calisabilir.
   durur (zip / .txt yok, yeniden adlandirma gerekmez).  Repodan
   "Code > Download ZIP" ile indirin ve bir klasore acin.
 
-  19 adet .py olmali.  Calistirilan dosya: qt_app.py
+  21 adet .py olmali.  Kaynaktan calistirilan dosya: qt_app.py
+  EXE'ye derlenen dosya: wip_start.py (2.8.0'dan beri)
   (KURTARMA.py uygulamanin parcasi degil, ayri bir aractir: veritabani
    bozulursa kullanilir - asagida "VERITABANI BOZULDUYSA".  PyInstaller
    derlemesine girmez.)
@@ -35,7 +36,12 @@ eski surumle yan yana calisabilir.
 3) DERLEME (Windows, cmd):
   py -m PyInstaller --onedir --windowed --noupx --icon=wip_icon.ico ^
     --add-data "wip_icon.ico;." --collect-all xlrd ^
-    --name "WIP TRACKER" qt_app.py
+    --collect-submodules openpyxl --collect-submodules PIL ^
+    --name "WIP TRACKER" wip_start.py
+
+  !!! 2.8.0'dan beri sondaki dosya qt_app.py DEGIL, wip_start.py !!!
+  Bu derleme BIR KERE yapilir; sonraki surumler 3b'deki gibi yalniz
+  dosya yapistirarak gelir.
 
   --collect-all xlrd: .xls okuyucusu tum dosyalariyla exe'ye girsin diye
   (v73).  ONEMLI: PyInstaller xlrd'yi KENDISINI calistiran Python'da
@@ -59,11 +65,45 @@ eski surumle yan yana calisabilir.
 
   Sonuc:  dist\WIP TRACKER\WIP TRACKER.exe
 
+3b) DERLEMEDEN GUNCELLEME (2.8.0)
+  Exe'nin yaninda, _internal ile ayni yerde bir  code  klasoru durur
+  (ilk acilista kendisi olusur; olusmadiysa elle acin):
+
+      WIP TRACKER\
+          WIP TRACKER.exe
+          _internal\
+          code\            <- yeni surumun .py dosyalari buraya
+
+  1. Repodan yeni surumu indirin (Code > Download ZIP), acin.
+  2. TUM .py dosyalarini  code  icine yapistirin ("degistir" deyin).
+  3. Programi kapatip acin.  Sol ustte yeni surum numarasi yazar.
+
+  - Hep TUM .py dosyalarini yapistirin, tek tek degil: program
+    dosyalarin ayni surume ait oldugunu kontrol eder (wip_version.py).
+    Eksik / karisik / hatali ise hangi dosya oldugunu soyler ve bu
+    bilgisayarda en son calisan surumu acar.
+  - Program ortak klasorden calisiyorsa  code  da ortaktir: bir kere
+    yapistirmak herkese yeter, herkes bir sonraki acilista alir.  Acik
+    programlar etkilenmez, dosyalar kilitli kalmaz.
+  - Dosyalar bu bilgisayara kopyalanip oradan calisir:
+    %LOCALAPPDATA%\WIP TRACKER\program  (son 3 surum saklanir).
+  -  code  bossa exe'nin icindeki surum calisir.  Exe'nin icindeki
+    surum code'dakinden yeniyse exe'ninki acilir.
+  - Bu klasore yazabilen herkes programi degistirebilir: ortak
+    klasorde yazma iznini yalniz kendinizde tutun.
+  - Dosyalarda kendiniz degisiklik yaparsaniz "changed" der ve acmaz
+    (karisik surum korumasi).
+  - YENIDEN DERLEME yalniz su durumda gerekir: yeni bir kutuphane, yeni
+    Python, yeni exe ikonu ya da wip_start.py'nin degismesi.  Boyle bir
+    guncellemede program bunu kendisi soyler.
+
 4) DOSYALAR
   wip_core.py          veri ve tum hesaplar (eski surumle ayni)
   wip_layout_assets.py B1000 sembolleri (eski surumle ayni)
   wip_logo_data.py     sol ustteki logo
-  qt_app.py            pencere, ust cubuk, sol menu  (CALISTIRILAN)
+  qt_app.py            pencere, ust cubuk, sol menu  (KAYNAKTAN CALISTIRILAN)
+  wip_start.py         exe'nin kendisi: code klasorunu okur (DERLENEN)
+  wip_version.py       surum numarasi ve dosya listesi
   qt_theme.py          renkler, gece / gunduz
   qt_widgets.py        ortak parcalar: filtre cipleri, tablolar, kartlar
   qt_auth.py           giris, sifre
@@ -78,6 +118,16 @@ eski surumle yan yana calisabilir.
   qt_forecast_tools.py Forecast > Tool need (2.5.0)
   qt_page_acc.py       Custom Analysis
   qt_page_settings.py  Data & Settings (ADMIN bolumu yalniz admin/co-admin)
+
+
+================================================================================
+2.8.0  -  DERLEMEDEN GUNCELLEME (17.12.2026)
+--------------------------------------------------------------------------------
+  * Exe'nin yanindaki  code  klasorune yeni .py dosyalarini yapistirmak
+    yeter, yeniden derleme yok.  Ayrintisi yukarida: 3b.
+  * Bu surum icin SON BIR KEZ derleyin - komut degisti: sondaki dosya
+    artik wip_start.py (bolum 3).
+  * Ekranlar, hesaplar ve veri 2.7.6 ile ayni.
 
 
 ================================================================================
