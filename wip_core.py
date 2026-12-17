@@ -12732,13 +12732,15 @@ def serial_traveler(db, serial_no, part_hint=""):
                    lead = (x - base).total_seconds() / 3600.0
            last_x = x if last_x is None else max(last_x, x)
        if i in done:
-           state = "done" if rec else "no booking"
+           state = "done"
        elif row and i == row.get("running_pos"):
            state = "on machine"
        elif rec:
            state = "booked"
        elif row and row.get("here_pos") is not None and i == row["here_pos"]:
            state = "waiting"
+       elif row and row.get("here_pos") is not None and i < row["here_pos"]:
+           state = "no booking"        # behind the part, nothing stored on it
        else:
            state = ""
        steps.append(line(step, c.get("label") or str(c["op"]), c.get("desc"), state, rec,

@@ -648,6 +648,8 @@ class TravelerDialog(QDialog):
             key = self.INK.get(s["state"])
             if key:
                 fg[(i, 2)] = ctx.TH[key]
+            elif s["state"] == "no booking":
+                fg[(i, 2)] = ctx.TH["muted"]
             if s["rework"]:
                 fg[(i, 10)] = ctx.TH["danger"]
         rows.append(["", "TOTAL", "", format_wf_hours(d["total"], unit), "", "", "", "", "",
@@ -656,8 +658,11 @@ class TravelerDialog(QDialog):
         bold.append(True)
         cols = [("LEAD %s" % unit.upper() if c[0] == "LEAD TIME" else c[0], c[1]) for c in self.COLS]
         n = sum(1 for s in d["steps"] if s["on_route"])
-        done = sum(1 for s in d["steps"] if s["on_route"] and s["state"] in ("done", "no booking"))
+        done = sum(1 for s in d["steps"] if s["on_route"] and s["state"] == "done")
+        nob = sum(1 for s in d["steps"] if s["state"] == "no booking")
         bits = ["%d of %d operations done (whole traveler)" % (done, n) if n else "no traveler stored for this part"]
+        if nob:
+            bits.append("%d passed with no booking" % nob)
         if d["status"]:
             bits.append(status_text(d["row"]) if d["row"] else d["status"])
         if d["start"]:

@@ -1,4 +1,4 @@
-WIP TRACKER 2.7.2 - YENI TASARIM (Qt / PySide6)
+WIP TRACKER 2.7.3 - YENI TASARIM (Qt / PySide6)
 =============================================
 
 Bu surum ekranlari bastan yeni tasarimla (Qt) kurar.  Veri, hesaplar ve
@@ -78,6 +78,14 @@ eski surumle yan yana calisabilir.
   qt_forecast_tools.py Forecast > Tool need (2.5.0)
   qt_page_acc.py       Custom Analysis
   qt_page_settings.py  Data & Settings (ADMIN bolumu yalniz admin/co-admin)
+
+
+================================================================================
+2.7.3  -  TRAVELER: NO BOOKING (17.12.2026)
+--------------------------------------------------------------------------------
+  * Show traveler: parcanin gectigi ama uzerinde hic kayit olmayan
+    operasyonun STATUS sutununda "no booking" yazar (eskiden bostu).
+    Henuz gelinmemis operasyonlar bos kalir.  Hesap degismedi.
 
 
 ================================================================================

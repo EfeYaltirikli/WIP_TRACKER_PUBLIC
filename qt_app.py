@@ -73,7 +73,7 @@ SETTINGS = ("settings", "Settings", "qt_page_settings", "Data & Settings")
 # The version under the name in the header (from v75 on: 2.0.1).
 #   x.y.Z  small fixes          x.Y.0  a middle-sized update
 #   X.0.0  a full renewal (interface or logic)
-VERSION = "2.7.2"
+VERSION = "2.7.3"
 # 2.6.0: how many pages the window is opening right now (nested opens
 # count), and whether a page is waiting for the background preparation -
 # then it must not pause (see show_page / wait_warm / start_warm)
